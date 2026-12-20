@@ -66,6 +66,8 @@ def snapshot():
                 with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Policies\Google\Chrome") as key:
                     chrome = json.loads(winreg.QueryValueEx(key, "ProxySettings")[0])
                     summary["chrome_policy"] = (
+                        winreg.QueryValueEx(key, "QuicAllowed")[0] == 0 and
+                        winreg.QueryValueEx(key, "WebRtcIPHandling")[0] == "disable_non_proxied_udp" and
                         chrome.get("ProxyMode") == "fixed_servers" and
                         chrome.get("ProxyServer") == f"http://127.0.0.1:{policy['relay']}"
                     )
@@ -93,6 +95,30 @@ def https_proxy(port, host, target_port=443, credentials=None, timeout=9):
     return conn
 
 
+def observation_summary():
+    """Only return coarse diagnostics. Never export raw samples, IPs, nodes or error strings."""
+    import sqlite3
+    try:
+        from agent.obs.store import MonitorReader
+        reader = MonitorReader()
+        snap = reader.snapshot()
+        code = snap["verdict"]["code"]
+        if code in {"storage", "offline"}:
+            return {"available": False}
+        since = time() - 3600
+        with closing(reader._conn()) as conn:
+            samples, exits = conn.execute(
+                "SELECT count(*), count(DISTINCT ip) FROM external_samples WHERE ts>=? AND probe_ok=1",
+                (since,)).fetchone()
+            changes = conn.execute(
+                "SELECT count(*) FROM verdicts WHERE ts>=? AND level IN ('bad','leak','warn')",
+                (since,)).fetchone()[0]
+        return {"available": True, "host_verdict": code, "host_age_s": snap.get("ext_age"),
+                "hour_successes": samples, "hour_distinct_exits": exits, "hour_warning_entries": changes}
+    except (ImportError, OSError, KeyError, TypeError, ValueError, sqlite3.Error):
+        return {"available": False}
+
+
 def chat(body):
     models, _ = configured_models()
     model = models.get(body.get("model"))
@@ -100,6 +126,8 @@ def chat(body):
     if not model or not model["ready"] or not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 4000:
         raise ValueError("请选择可用模型，并输入 1 至 4000 个字符。")
     status = snapshot()
+    if model["local"]:
+        status["observations"] = observation_summary()
     message = (
         "你是 Windows 代理环境助手。用清晰中文，区分实测与推测，只提供诊断建议。"
         "你没有工具执行权限，外部 IP 未探测时不能声称无泄漏。"

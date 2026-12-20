@@ -84,9 +84,8 @@ class EnvironmentPane:
         self.whitelist_window = None
         self._message_level = None
         self._message_job = None
-        self._default_message = "等待操作"
+        self._default_message = "正在核对配置…"
         self._default_level = "ok"
-        self.glow_phase = 0.0
 
         self.actions = tk.Frame(parent, bg=bg)
         self._build_commands(bg, font)
@@ -99,7 +98,6 @@ class EnvironmentPane:
         self.actions.after(1, self.refresh)
         self.actions.after(100, self._drain)
         self.actions.after(5000, self._tick)
-        self.actions.after(90, self._glow_tick)
 
     # ------------------------------------------------------------ 构建
     def _build_commands(self, bg, font):
@@ -118,9 +116,10 @@ class EnvironmentPane:
         self.buttons = []
         for index, (title, icon, command, primary) in enumerate(entries):
             button = CommandButton(
-                grid, title, command, icon=icon, primary=primary, icon_only=True,
+                grid, title, command, icon=icon, primary=primary, icon_only=False,
                 tooltip=title, font=font, width=44, height=34, icon_size=14,
             )
+            button.caption = ("打开 Verge", "查出口", "DNS / RTC", "白名单", "模型", "刷新")[index]
             button.grid(row=0, column=index, sticky="ew", padx=(0, 5) if index < 5 else (0, 0))
             self.buttons.append(button)
 
@@ -131,8 +130,8 @@ class EnvironmentPane:
         inner.pack(fill="both", expand=True, padx=1, pady=1)
         row = tk.Frame(inner, bg=PANEL)
         row.pack(fill="x", padx=10, pady=5)
-        tk.Label(row, text="ENV", bg=PANEL, fg=ACCENT,
-                 font=(UI, 7, "bold")).pack(side="left")
+        tk.Label(row, text="状态", bg=PANEL, fg=ACCENT,
+                 font=(UI, 9, "bold")).pack(side="left")
         tk.Frame(row, bg=BORDER, width=1, height=12).pack(
             side="left", fill="y", padx=8, pady=(2, 2))
         self._message_dot = tk.Canvas(row, width=7, height=7, bg=PANEL,
@@ -145,7 +144,7 @@ class EnvironmentPane:
         self.message.pack(side="left")
 
     def _build_chat(self, bg, fg, font):
-        SectionRule(self.chat, "本地助手", "AGENT", bg=bg).pack(fill="x", pady=(0, 5))
+        SectionRule(self.chat, "环境助手", bg=bg).pack(fill="x", pady=(0, 5))
         ask = tk.Frame(self.chat, bg=bg)
         ask.pack(fill="x")
         self.model_wrap = tk.Frame(ask, bg=bg)
@@ -201,8 +200,8 @@ class EnvironmentPane:
         shell.pack(fill="both", expand=True, padx=1, pady=1)
         head = tk.Frame(shell, bg=PANEL)
         head.pack(fill="x", padx=11, pady=(7, 0))
-        tk.Label(head, text="OUTPUT // 输出", bg=PANEL, fg=DIM,
-                 font=(UI, 7, "bold")).pack(side="left")
+        tk.Label(head, text="回答", bg=PANEL, fg=DIM,
+                 font=(UI, 9, "bold")).pack(side="left")
         self.output_state = tk.Label(head, text="● 待机", bg=PANEL, fg=DIM, font=(UI, 8))
         self.output_state.pack(side="right")
         GradientRule(shell, color=ACCENT, height=1, fade=PANEL).pack(
@@ -221,6 +220,7 @@ class EnvironmentPane:
 
     def _select_model(self, _event=None):
         self.preferred = self.models.get(self.model.get())
+        self.ask.configure(state="normal" if self.preferred and "/chat" not in self.pending else "disabled")
         self._clear_model_selection()
 
     def _clear_model_selection(self):
@@ -317,11 +317,11 @@ class EnvironmentPane:
         if not relay:
             self._set_default("Chrome 转发未就绪", "bad")
         elif not ready:
-            self._set_default("白名单待激活", "warn")
+            self._set_default("无法确认受管路由", "warn")
         elif not policy:
             self._set_default("Chrome 代理策略未安装", "warn")
         else:
-            self._set_default("等待操作", "ok")
+            self._set_default("Chrome 配置与端口就绪 · 实际出口请点「查出口」", "ok")
 
         self.options = data.get("models", {})
         self.default = data.get("default")
@@ -329,14 +329,16 @@ class EnvironmentPane:
                    if model.get("ready") and not model.get("hidden")}
         self.models = self._model_labels(visible)
         self.model.configure(values=list(self.models))
+        # Pin by model ID. A refresh must never redirect an in-progress question.
         choice = self.preferred or self.default
-        self.model.set(next(
-            (label for label, name in self.models.items() if name == choice),
-            next(iter(self.models), ""),
-        ))
+        selected = next((label for label, name in self.models.items() if name == choice), "")
+        if selected:
+            self.preferred = choice
+        self.model.set(selected or ("模型不可用，请重新选择" if choice else "请选择模型"))
+        if not selected and choice:
+            self._set_default("所选模型不可用，请手动选择其他模型", "warn")
         if "/chat" not in self.pending:
-            self._set_output("● 就绪" if self.models else "● 待机",
-                             ACCENT if self.models else DIM)
+            self._set_output("就绪" if selected else "待选择", ACCENT if selected else DIM)
 
     # ------------------------------------------------------------ 动作
     def refresh(self):
@@ -346,6 +348,8 @@ class EnvironmentPane:
         self.refresh()
         if self.refresh_external():
             self._notify("已请求更新外部观测。", "info")
+        else:
+            self._notify("未连接后台监控，请检查采样进程。", "warn")
 
     def check_leaks(self):
         if "/leaks" not in self.pending:
@@ -362,21 +366,12 @@ class EnvironmentPane:
         self.refresh()
         self.actions.after(5000, self._tick)
 
-    def _glow_tick(self):
-        try:
-            self.glow_phase = (self.glow_phase + 0.018) % 1.0
-            for button in self.buttons:
-                button.set_glow(self.glow_phase)
-            self.actions.after(90, self._glow_tick)
-        except tk.TclError:
-            pass
-
     def send(self):
         prompt = self.prompt.get().strip()
         model = self.models.get(self.model.get())
-        if prompt and model and "/chat" not in self.pending:
+        if prompt and model and model == self.preferred and "/chat" not in self.pending:
             self._show_answer("模型正在响应…")
-            self._set_output("● 响应中", WARN)
+            self._set_output("响应中", WARN)
             self.console.configure(bg=ACCENT_DEEP)
             self.ask.configure(state="disabled")
             self._run("/chat", {"model": model, "prompt": prompt})
@@ -402,7 +397,7 @@ class EnvironmentPane:
         def worker():
             try:
                 result = _request(path, body)
-            except (OSError, ValueError, TypeError, ImportError, KeyError, http.client.HTTPException) as error:
+            except Exception as error:  # Always release the pending action, even for malformed replies.
                 message = str(error) if isinstance(error, ValueError) else "本机环境组件暂时不可用。"
                 result = {"error": message}
             self.queue.put((path, result))
@@ -467,7 +462,7 @@ class EnvironmentPane:
                     self._notify(data.get("message") or "操作完成。", "ok")
                 if path == "/repair":
                     self.refresh()
-            self.ask.configure(state="normal" if self.models and "/chat" not in self.pending else "disabled")
+            self.ask.configure(state="normal" if self.model.get() in self.models and "/chat" not in self.pending else "disabled")
         self.actions.after(100, self._drain)
 
     @staticmethod
@@ -476,7 +471,7 @@ class EnvironmentPane:
             label = f"{entry['model']} · 本地"
         elif entry.get("aggregate"):
             base = entry['base'].removeprefix('https://').rstrip('/').split('/', 1)[0]
-            label = f"{entry['model']} · {base}"
+            label = f"云端 · {entry['model']} · {base}"
         else:
             provider = {
                 "ds-chat": "DeepSeek", "ds-r1": "DeepSeek 推理", "qwen-plus": "通义千问",

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import sqlite3
+import json
 import threading
 import time
 from pathlib import Path
@@ -15,6 +16,11 @@ from pathlib import Path
 from ..config import DB_FILE, _ensure_dirs
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS monitor_live (
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  snapshot TEXT, refresh INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO monitor_live(id) VALUES (1);
 CREATE TABLE IF NOT EXISTS external_samples (
   ts          REAL PRIMARY KEY,
   ip          TEXT,
@@ -123,18 +129,27 @@ class Store:
             "internal_samples": {"direct_conns": "INTEGER", "proxy_conns": "INTEGER"},
         }
         for table, cols in want.items():
-            try:
-                have = {r[1] for r in c.execute(f"PRAGMA table_info({table})").fetchall()}
-            except Exception:
-                continue
+            have = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
             for name, typ in cols.items():
                 if name not in have:
                     try:
                         c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {typ}")
-                    except Exception:
-                        pass
+                    except sqlite3.OperationalError:
+                        if name not in {r[1] for r in c.execute(f"PRAGMA table_info({table})")}:
+                            raise
 
     # ---------------------------------------------------------- 写入
+    def publish(self, snapshot):
+        # A single WAL row is separate from the throttled history.
+        self._conn().execute("UPDATE monitor_live SET snapshot=? WHERE id=1",
+                             (json.dumps(snapshot, ensure_ascii=False),))
+
+    def consume_refresh(self):
+        conn = self._conn()
+        if conn.execute("SELECT refresh FROM monitor_live WHERE id=1").fetchone()[0]:
+            return conn.execute("UPDATE monitor_live SET refresh=0 WHERE id=1 AND refresh=1").rowcount
+        return False
+
     def add_external(self, d: dict):
         cols = ("ip country cc city isp asn latency_ms probe_ok probe_error "
                 "dns_ip dns_country dns_cc dns_isp consistent "
@@ -330,3 +345,44 @@ class Store:
                 return before - after
         except Exception:
             return 0
+
+
+class MonitorReader:
+    """HUD client. No sampler, schema migration, pruning or long waits on the Tk thread."""
+    def __init__(self, path=DB_FILE):
+        self.path = Path(path)
+        self.conn = None
+
+    def _conn(self):
+        if self.conn is None:
+            self.conn = sqlite3.connect(self.path.resolve().as_uri() + "?mode=rw", uri=True,
+                                        timeout=0.05, isolation_level=None)
+            self.conn.row_factory = sqlite3.Row
+        return self.conn
+
+    def snapshot(self):
+        try:
+            row = self._conn().execute("SELECT snapshot FROM monitor_live WHERE id=1").fetchone()
+            snap = json.loads(row[0]) if row and row[0] else {}
+            if (isinstance(snap, dict) and isinstance(snap.get("verdict"), dict)
+                    and snap["verdict"].get("code") and 0 <= time.time() - float(snap.get("ts", 0)) <= 15):
+                return snap
+            code = "offline"
+        except (sqlite3.Error, ValueError, TypeError):
+            code = "storage" if self.path.exists() else "offline"
+        return {"verdict": {"level": "warn", "code": code,
+                "msg": "后台超过 15 秒未更新" if code == "offline" else "暂时无法读取观测数据库"}}
+
+    def request_external(self):
+        if self.snapshot()["verdict"]["code"] in {"offline", "storage"}:
+            return False
+        try:
+            return bool(self._conn().execute("UPDATE monitor_live SET refresh=1 WHERE id=1").rowcount)
+        except sqlite3.Error:
+            return False
+
+    def latest_ip_change(self, until):
+        try:
+            return Store.latest_ip_change(self, until)
+        except sqlite3.Error:
+            return None

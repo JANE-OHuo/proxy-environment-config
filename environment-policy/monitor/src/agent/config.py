@@ -143,13 +143,18 @@ def _toml_val(v: Any) -> str:
 
 # ---------------------------------------------------------------- 状态
 
-def load_state() -> dict:
+def load_state(*, strict=False) -> dict:
     _ensure_dirs()
     if not STATE_FILE.exists():
         return {}
     try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    except Exception:
+        state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            raise ValueError("Invalid state")
+        return state
+    except (OSError, ValueError):
+        if strict:
+            raise
         return {}
 
 

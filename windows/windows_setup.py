@@ -11,6 +11,9 @@ import sys
 import tkinter as tk
 from tkinter import filedialog, messagebox
 import winreg
+import sqlite3
+import time
+import shutil
 
 
 HERE = Path(__file__).resolve().parent
@@ -106,13 +109,17 @@ def select_agent(state, app):
     return state / "agent"
 
 
-def has_legacy_monitor(agent):
+def legacy_monitor(agent):
     startup = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup"
     try:
         script = (startup / "network-agent-daemon.vbs").read_text(encoding="ascii")
     except (FileNotFoundError, UnicodeError):
-        return False
-    return str(agent / "src").casefold() in script.casefold()
+        return None
+    if str(agent / "src").casefold() not in script.casefold():
+        return None
+    if " -B -m agent daemon" not in script and str(agent / "na-monitor.pyw") not in script:
+        raise ValueError("检测到自定义监控启动项，请保留原件并核对启动配置。")
+    return startup / "network-agent-daemon.vbs"
 
 
 def wait_for_verge(host, verge, parent, fresh):
@@ -157,6 +164,12 @@ STOP_COMPANIONS = r"""
 $ErrorActionPreference = 'Stop'
 $scripts = @('na-hud.pyw','na-monitor.pyw') | ForEach-Object { Join-Path $env:CLASH_SETUP_AGENT $_ }
 foreach ($item in Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'") {
+    if ($env:CLASH_SETUP_LEGACY -and $item.ProcessId -eq $env:CLASH_SETUP_DAEMON_PID -and
+        $item.CommandLine -match ' -B -m agent daemon\s*$') {
+        $running = Get-Process -Id $item.ProcessId -ErrorAction Stop
+        Stop-Process -InputObject $running
+        if (!$running.WaitForExit(8000)) { throw 'Legacy monitor did not exit.' }
+    }
     foreach ($script in $scripts) {
         $quoted = '"' + $script + '"'
         $command = ([string]$item.CommandLine).TrimEnd()
@@ -173,20 +186,79 @@ foreach ($item in Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'") {
 """
 
 
-def install_companion(agent, state, verge):
+def install_companion(agent, state, verge, *, keep_shortcuts=False):
     pythonw = Path(sys.executable).with_name("pythonw.exe")
-    legacy = has_legacy_monitor(agent)
+    legacy = legacy_monitor(agent)
+    pid_file = agent / "data/daemon.pid"
+    pid = pid_file.read_text(encoding="ascii").strip() if legacy and pid_file.is_file() else None
     env = dict(os.environ, CLASH_SETUP_AGENT=str(agent), CLASH_SETUP_STATE=str(state),
                CLASH_SETUP_PYTHONW=str(pythonw), CLASH_SETUP_VERGE=str(verge),
+               CLASH_SETUP_DAEMON_PID=str(pid) if pid else "0",
                CLASH_SETUP_LEGACY=" --skip-monitor" if legacy else "")
     shell = [str(POWERSHELL), "-NoProfile", "-NonInteractive", "-Command"]
+    desktop = load_script("install-desktop")
+    old_launcher = legacy.read_bytes() if legacy else None
+    replacement = None
+    if legacy:
+        text = old_launcher.decode("ascii")
+        replacement = text.replace(' -B -m agent daemon"', ' -B " & Chr(34) & "' +
+                                   str(agent / "na-monitor.pyw") + '" & Chr(34)').encode("ascii")
+    folder = None
     subprocess.run([*shell, STOP_COMPANIONS], env=env, check=True)
-    load_script("install-desktop").install(agent, state)
-    (state / "verge-exe.txt").write_text(str(verge), encoding="utf-8")
-    (state / "agent-root.txt").write_text(str(agent), encoding="utf-8")
-    subprocess.run([*shell, SHORTCUTS], env=env, check=True)
-    for script in (("na-hud.pyw",) if legacy else ("na-monitor.pyw", "na-hud.pyw")):
-        subprocess.Popen([str(pythonw), "-B", str(agent / script)], cwd=agent, close_fds=True)
+    try:
+        folder = desktop.install(agent, state)
+        if legacy and replacement != old_launcher:
+            if not folder:
+                from uuid import uuid4
+                folder = state / "rollback" / uuid4().hex
+                folder.mkdir(parents=True)
+                (folder / "files.json").write_text("[]", encoding="utf-8")
+            (folder / "previous-launcher.txt").write_bytes(old_launcher)
+            (folder / "new-launcher.txt").write_bytes(replacement)
+            desktop.replace_file(folder / "new-launcher.txt", legacy)
+        start = time.time()
+        monitor = subprocess.Popen([str(pythonw), "-B", str(agent / "na-monitor.pyw")], cwd=agent)
+        wait_for_snapshot(agent, start, monitor)
+        hud = subprocess.Popen([str(pythonw), "-B", str(agent / "na-hud.pyw")], cwd=agent)
+        time.sleep(1.5)
+        if hud.poll() is not None or monitor.poll() is not None:
+            raise ValueError("新版浮窗未能启动。")
+        (state / "verge-exe.txt").write_text(str(verge), encoding="utf-8")
+        (state / "agent-root.txt").write_text(str(agent), encoding="utf-8")
+        if not keep_shortcuts:
+            subprocess.run([*shell, SHORTCUTS], env=env, check=True)
+    except Exception:
+        subprocess.run([*shell, STOP_COMPANIONS], env=env, check=True)
+        if folder:
+            if legacy and (folder / "previous-launcher.txt").exists() and legacy.read_bytes() == replacement:
+                desktop.replace_file(folder / "previous-launcher.txt", legacy)
+            desktop.rollback(folder, agent, state)
+        if legacy:
+            subprocess.Popen(["wscript.exe", str(legacy)])
+        elif (agent / "na-monitor.pyw").is_file():
+            subprocess.Popen([str(pythonw), "-B", str(agent / "na-monitor.pyw")], cwd=agent)
+        if (agent / "na-hud.pyw").is_file():
+            subprocess.Popen([str(pythonw), "-B", str(agent / "na-hud.pyw")], cwd=agent)
+        raise
+    return folder
+
+
+def wait_for_snapshot(agent, start, process):
+    db = (agent / "data/observe.db").resolve().as_uri() + "?mode=ro"
+    until = time.monotonic() + 35
+    while process.poll() is None and time.monotonic() < until:
+        try:
+            conn = sqlite3.connect(db, uri=True, timeout=0.1)
+            try:
+                row = conn.execute("SELECT snapshot FROM monitor_live WHERE id=1").fetchone()
+                if row and row[0] and json.loads(row[0]).get("ts", 0) >= start:
+                    return
+            finally:
+                conn.close()
+        except (sqlite3.Error, ValueError):
+            pass
+        time.sleep(0.4)
+    raise ValueError("后台采样未能发布新数据。")
 
 
 def deploy(parent):
@@ -228,7 +300,7 @@ def deploy(parent):
     install_companion(agent, host.STATE, verge)
     chrome = load_script("chrome-policy")
     desired = chrome.settings()
-    browser_status = "Chrome 代理策略已启用。"
+    browser_status = "Chrome 代理策略已写入，本次未重新验证浏览器出口。"
     if chrome.read_policy(winreg.HKEY_CURRENT_USER, desired) != desired:
         browser_status = "以后再运行 Install.cmd，可以为普通 Chrome 启用保护。"
         if chrome_path().is_file() and messagebox.askyesno(

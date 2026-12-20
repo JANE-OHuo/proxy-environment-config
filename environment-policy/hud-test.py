@@ -3,7 +3,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 
 
 HERE = Path(__file__).resolve().parent
@@ -28,7 +28,7 @@ def mock_request(action, body):
     if action == "/whitelist":
         return {"entries": [("DOMAIN", "fixture.invalid")]}
     if action == "/leaks":
-        return {"ts": 1, "dns": {"resolvers": [{"ip": "8.8.8.8", "geo": "United States", "country": "US"}],
+        return {"ts": time(), "dns": {"resolvers": [{"ip": "8.8.8.8", "geo": "United States", "country": "US"}],
                                  "expected": ["US"], "unexpected": False, "matched": True, "completed": 3},
                 "webrtc": {"public_udp": ["8.8.4.4"], "complete": True, "errors": []}}
     return {"status": {"mode": "rule", "tun": True, "relay": True, "protected": True, "ready": True,
@@ -57,7 +57,7 @@ def verify(hud):
     assert len({button.winfo_rooty() for button in pane.buttons}) == 1
     assert pane.status.winfo_height() < 50
     assert hud.mode_chip.winfo_viewable()
-    assert pane.glow_phase > 0
+    assert all(button.caption for button in pane.buttons)
     pane.model.selection_range(0, "end")
     pane._clear_model_selection()
     root.update()
@@ -89,6 +89,15 @@ def verify(hud):
     assert pane.answer.winfo_height() == pane.answer.winfo_reqheight()
     assert pane.answer.dlineinfo("1.0")
 
+    offline = mock_request("/status", {})
+    offline["models"]["local"]["ready"] = False
+    offline["models"]["remote"] = {"local": False, "model": "test-remote", "ready": True}
+    pane._show_status(offline)
+    assert pane.model.get() not in pane.models
+    pane.send()
+    assert "/chat" not in pane.pending
+    pane._show_status(mock_request("/status", {}))
+    assert pane.models[pane.model.get()] == "local"
     hud._toggle_detail()
     root.update()
     assert not pane.chat.winfo_viewable()

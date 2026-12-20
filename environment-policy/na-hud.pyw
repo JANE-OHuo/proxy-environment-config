@@ -6,9 +6,8 @@ import sys
 root = Path(__file__).resolve().parent
 os.environ["CLASH_ENV_AGENT"] = str(root)
 sys.path.insert(0, str(root / "src"))
-from agent.config import load_settings
 from agent.hud import launch
-from agent.obs.sampler import Sampler
+from agent.obs.store import MonitorReader
 
-sampler = Sampler(load_settings())
-launch(sampler, sampler.store, alpha=0.92, detailed=True)
+reader = MonitorReader()
+launch(reader, reader, alpha=0.98, detailed=True)

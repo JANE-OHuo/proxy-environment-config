@@ -5,6 +5,9 @@ import os
 from pathlib import Path
 import sys
 import threading
+import logging
+from logging.handlers import RotatingFileHandler
+import subprocess
 
 
 root = Path(__file__).resolve().parent
@@ -20,6 +23,32 @@ kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 kernel.OpenProcess.restype = wintypes.HANDLE
 kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
 kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+
+
+def popup(level, text):
+    import tkinter as tk
+    from agent.hud_style import PANEL, TEXT, UI, BAD, OK, monitor_bounds, round_window
+    window = tk.Tk()
+    window.overrideredirect(True)
+    window.attributes("-topmost", True)
+    window.configure(bg=PANEL, padx=18, pady=14)
+    tk.Label(window, text="观测已恢复" if level == "ok" else "网络观测异常",
+             font=(UI, 10, "bold"), bg=PANEL, fg=OK if level == "ok" else BAD).pack(anchor="w")
+    tk.Label(window, text=text, font=(UI, 10), bg=PANEL, fg=TEXT,
+             wraplength=320, justify="left").pack(anchor="w", pady=(5, 0))
+    window.update_idletasks()
+    _, _, right, bottom = monitor_bounds(0, 0)
+    window.geometry(f"+{right-window.winfo_width()-24}+{bottom-window.winfo_height()-24}")
+    round_window(window)
+    window.bind("<Button-1>", lambda _: window.destroy())
+    window.after(7000, window.destroy)
+    window.mainloop()
+
+
+def notify(level, code, message):
+    if level in ("bad", "leak") or code == "recovered":
+        subprocess.Popen([sys.executable, "-B", __file__, "--notice", level, message],
+                         creationflags=subprocess.CREATE_NO_WINDOW, close_fds=True)
 
 
 def main():
@@ -44,11 +73,17 @@ def main():
                 finally:
                     kernel.CloseHandle(process)
         pid_file.write_text(str(os.getpid()), encoding="ascii")
-        Sampler(load_settings()).start()
+        logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(message)s",
+                            handlers=[RotatingFileHandler(DATA_DIR / "logs/monitor.log",
+                                      maxBytes=65536, backupCount=1, encoding="utf-8")])
+        Sampler(load_settings(), on_event=notify).start()
         threading.Event().wait()
     finally:
         kernel.CloseHandle(mutex)
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 4 and sys.argv[1] == "--notice":
+        popup(*sys.argv[2:])
+    else:
+        main()

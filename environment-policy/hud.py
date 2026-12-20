@@ -10,7 +10,7 @@ from tkinter import font as tkfont
 from .hud_environment import EnvironmentPane
 from .hud_style import (
     ACCENT, ACCENT_2, ACCENT_3, BAD, BG, BORDER, DIM, INFO, LEAK, MUTED, PANEL, PANEL_HI, TEXT,
-    UI, WARN, EdgeTab, GradientRule, ModeChip, StatusChip, StatusRail, Tooltip, clamp_window,
+    UI, WARN, EdgeTab, GradientRule, ModeChip, StatusChip, OK, Tooltip, clamp_window,
     configure_theme, monitor_bounds, place_window, round_window, window_handle, window_rect,
 )
 from .obs.rules import short_label
@@ -23,7 +23,7 @@ MENU_HL = PANEL_HI
 MENU_BORDER = BORDER
 
 LEVEL_COLOR = {
-    "ok": ACCENT,
+    "ok": OK,
     "info": INFO,
     "warn": WARN,
     "bad": BAD,
@@ -36,7 +36,7 @@ FONT_CANDIDATES = ["Cascadia Mono", "Consolas", "JetBrains Mono", "Courier New"]
 # ---------------------------------------------------------------- 尺寸
 COL_KEY_W = 46
 COL_VAL_W = 198
-COL_GAP = 18
+COL_GAP = 32
 MAX_ROWS = 10
 MIN_WIDTH = 560
 
@@ -48,7 +48,7 @@ COLLAPSE_DELAY = 0.65
 POLL_MS = 160
 
 FS_SMALL = 9
-FS_TIME = 15
+FS_TIME = 10
 
 # Win32
 GWL_EXSTYLE = -20
@@ -99,11 +99,7 @@ def _fit(s: str, limit: int = 28) -> str:
 def _flag(cc: str | None) -> str:
     if not cc or len(cc) != 2:
         return ""
-    base = 0x1F1E6
-    try:
-        return chr(base + ord(cc[0].upper()) - 65) + chr(base + ord(cc[1].upper()) - 65)
-    except Exception:
-        return ""
+    return cc.upper()
 
 
 _EMPTY_VALUES = {"-", "探测中…", "未取得", "待测"}
@@ -129,8 +125,10 @@ class Hud:
         self._dragging = False
         self._click_through = False
         self._menu_win: tk.Toplevel | None = None
-        self._level = "ok"
+        self._level = "info"
         self._tip_text = {}
+        self._history = []
+        self._last_sample = None
         self._change_sample = None
         self._ip_change = None
 
@@ -154,8 +152,9 @@ class Hud:
         self.font = _pick_font(self.root)
         cell_font = tkfont.Font(root=self.root, font=(self.font, FS_SMALL))
         key_labels = ("Chrome 出口", "WebRTC UDP", "Chrome 转发", "Chrome 策略")
-        self.key_w = max(COL_KEY_W, max(cell_font.measure(label) for label in key_labels) + 4)
-        self.val_w = max(COL_VAL_W, cell_font.measure("0" * 28) + 10)
+        key_font = tkfont.Font(root=self.root, font=(UI, FS_SMALL))
+        self.key_w = max(COL_KEY_W, max(key_font.measure(label) for label in key_labels) + 12)
+        self.val_w = max(COL_VAL_W, cell_font.measure("0" * 24) + 8)
         self._build()
         self.root.update_idletasks()
         self._restore_pos()
@@ -181,10 +180,6 @@ class Hud:
         inner = tk.Frame(self.outer, bg=BG)
         inner.pack(fill="both", expand=True, padx=1, pady=1)
 
-        # 左侧信号呼吸灯条
-        self.rail = StatusRail(inner, width=3)
-        self.rail.pack(side="left", fill="y")
-
         body = tk.Frame(inner, bg=BG)
         body.pack(side="left", fill="both", expand=True, padx=(13, 13), pady=(10, 10))
         self.body = body
@@ -194,19 +189,26 @@ class Hud:
         self.header.pack(fill="x", pady=(0, 7))
         left = tk.Frame(self.header, bg=BG, cursor="fleur")
         left.pack(side="left")
-        self.lbl_time = tk.Label(left, text="--:--:--", bg=BG, fg=TEXT,
-                                 font=(self.font, FS_TIME, "bold"), anchor="w", cursor="fleur")
-        self.lbl_time.pack(side="left")
-        tk.Label(left, text="LOCAL", bg=BG, fg=DIM, font=(UI, 7, "bold"),
-                 cursor="fleur").pack(side="left", padx=(10, 0), pady=(5, 0))
+        logo = tk.Canvas(left, width=29, height=28, bg=BG, highlightthickness=0, cursor="fleur")
+        logo.pack(side="left", padx=(0, 7))
+        for x, h, color in ((4, 7, ACCENT), (11, 17, ACCENT), (18, 11, ACCENT_3), (25, 21, ACCENT_3)):
+            logo.create_line(x, 24-h, x, 24, width=4, fill=color, capstyle="round")
+        tk.Label(left, text="网络状态", bg=BG, fg=TEXT, font=(UI, 12, "bold"),
+                 cursor="fleur").pack(side="left")
+        self.detail_button = tk.Button(self.header, text="精简", relief="flat", bd=0, padx=6,
+            bg=BG, fg=ACCENT, activebackground=PANEL, activeforeground=TEXT,
+            font=(UI, 9), cursor="hand2", command=self._toggle_detail)
+        self.detail_button.pack(side="right", padx=(12, 0))
+        self.lbl_time = tk.Label(self.header, text="--:--:--", bg=BG, fg=MUTED,
+                                 font=(self.font, FS_TIME), cursor="fleur")
+        self.lbl_time.pack(side="right", padx=(14, 0))
         self.mode_chip = ModeChip(left)
         self.mode_chip.pack(side="left", padx=(10, 0), pady=(2, 0))
 
         self.verdict = StatusChip(self.header)
         self.verdict.pack(side="right")
         self.verdict_tip = Tooltip(self.verdict, lambda: self._tip_text.get("verdict"))
-        self.rule = GradientRule(body, color=LEVEL_COLOR["ok"], height=2)
-        self.rule.pack(fill="x", pady=(0, 9))
+        tk.Frame(body, bg=BORDER, height=1).pack(fill="x", pady=(3, 10))
 
         # ---- 观测网格
         self.grid = tk.Frame(body, bg=BG)
@@ -215,19 +217,14 @@ class Hud:
             self.grid.columnconfigure(col, minsize=w)
         self.grid.columnconfigure(2, minsize=COL_GAP)
 
-        head_external = tk.Frame(self.grid, bg=BG)
-        head_external.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
-        tk.Label(head_external, text="外部观测", bg=BG, fg=MUTED,
-                 font=(UI, 8, "bold")).pack(side="left")
-        tk.Label(head_external, text="EXT", bg=BG, fg=DIM,
-                 font=(UI, 7, "bold")).pack(side="left", padx=(6, 0), pady=(1, 0))
-
-        head_internal = tk.Frame(self.grid, bg=BG)
-        head_internal.grid(row=0, column=3, columnspan=2, sticky="w", pady=(0, 4))
-        tk.Label(head_internal, text="内部观测", bg=BG, fg=MUTED,
-                 font=(UI, 8, "bold")).pack(side="left")
-        tk.Label(head_internal, text="INT", bg=BG, fg=DIM,
-                 font=(UI, 7, "bold")).pack(side="left", padx=(6, 0), pady=(1, 0))
+        for col, name in ((0, "出口与浏览器"), (3, "连接与代理")):
+            head = tk.Frame(self.grid, bg=BG)
+            head.grid(row=0, column=col, columnspan=2, sticky="ew", pady=(0, 5))
+            tk.Label(head, text=name, bg=BG, fg=ACCENT, font=(UI, 9, "bold")).pack(side="left")
+            if col == 3:
+                self.traffic = tk.Canvas(head, bg=BG, width=94, height=19, highlightthickness=0)
+                self.traffic.pack(side="right", padx=(0, 7))
+                Tooltip(self.traffic, lambda: "最近 40 个样本的下载速率，相对刻度")
 
         self.divider = tk.Frame(self.grid, bg=BORDER, width=1)
         self.divider.grid(row=0, column=2, rowspan=MAX_ROWS + 1, sticky="ns", pady=(1, 1))
@@ -237,16 +234,16 @@ class Hud:
         for i in range(MAX_ROWS):
             r = 1 + i
             ek = tk.Label(self.grid, text="", bg=BG, fg=MUTED,
-                          font=(self.font, FS_SMALL), anchor="w")
+                          font=(UI, FS_SMALL), anchor="w", pady=2)
             ek.grid(row=r, column=0, sticky="w")
             ev = tk.Label(self.grid, text="", bg=BG, fg=FG,
-                          font=(self.font, FS_SMALL), anchor="w")
+                          font=(UI, FS_SMALL), anchor="w", pady=2)
             ev.grid(row=r, column=1, sticky="w")
             ik = tk.Label(self.grid, text="", bg=BG, fg=MUTED,
-                          font=(self.font, FS_SMALL), anchor="w")
+                          font=(UI, FS_SMALL), anchor="w", pady=2)
             ik.grid(row=r, column=3, sticky="w")
             iv = tk.Label(self.grid, text="", bg=BG, fg=FG,
-                          font=(self.font, FS_SMALL), anchor="w")
+                          font=(UI, FS_SMALL), anchor="w", pady=2)
             iv.grid(row=r, column=4, sticky="w")
             for label, key in ((ek, ek), (ev, ek), (ik, ik), (iv, ik)):
                 Tooltip(label, lambda key=key: self._tip_text.get(key.cget("text")))
@@ -262,6 +259,7 @@ class Hud:
 
     def _relayout(self):
         """按当前视图显示/隐藏行，并重算窗口尺寸。"""
+        self.detail_button.configure(text="精简" if self.detailed else "详情")
         self.environment.set_detailed(self.detailed)
         n = self._visible_rows()
         for i, rr in enumerate(self.rows):
@@ -340,7 +338,7 @@ class Hud:
     def _save_state(self):
         try:
             from .config import load_state, save_state
-            st = load_state()
+            st = load_state(strict=True)
             st["hud_pos"] = [self._x, self._y]
             st["hud_dock"] = self.dock
             st["hud_detailed"] = self.detailed
@@ -615,15 +613,15 @@ class Hud:
     def _refresh_external(self):
         if self.sampler is None:
             return False
-        self.sampler.request_external()
-        return True
+        return self.sampler.request_external() is not False
 
     def refresh(self):
         try:
             s = self.sampler.snapshot() if self.sampler else {}
             self._render(s)
-        except Exception:
-            pass
+        except Exception as exc:
+            self.verdict.set_state(WARN, "显示异常")
+            self._tip_text["verdict"] = type(exc).__name__
 
     def _refresh_tick(self):
         self.refresh()
@@ -656,6 +654,8 @@ class Hud:
         chrome_value = f"{_flag(chrome.get('location'))} {chrome_ip}".strip() if chrome_ip else "待检测"
         if "/egress" in self.environment.pending:
             chrome_value = "检测中…"
+        elif chrome_ip and not 0 <= time.time() - chrome.get("ts", 0) < 120:
+            chrome_value = "已过期 · 请复测"
         elif chrome.get("error"):
             chrome_value = "未取得"
         cells.append(("Chrome 出口", chrome_value))
@@ -664,7 +664,10 @@ class Hud:
             if chrome_ip else chrome.get("error") or "点击「检测出口」查询 Chrome 转发的 HTTPS 出口。"
         )
         cells.extend(self._browser_cells())
-        cells.append(("采样时间", _sample_time(timestamp, "%H:%M:%S") if timestamp else "等待采样"))
+        age = time.time() - timestamp if timestamp else None
+        expired = age is not None and not 0 <= age <= (s.get("intl") or {}).get("_ttl", 120)
+        cells.append(("采样时间", ("已过期 · " if expired else "") + _sample_time(timestamp, "%H:%M:%S")
+                      if timestamp else "等待采样"))
         self._tip_text["采样时间"] = "最近一轮主机外部观测时间。点击「刷新观测」可立即请求新一轮探测。"
 
         if self.detailed:
@@ -675,7 +678,7 @@ class Hud:
                 ("归属", _short_isp(org) if org else "-"),
                 ("城市", ext.get("city") or "-"),
                 ("Web", web),
-                ("IPv6", "无全局地址" if not v6 else f"{v6} 个全局地址"),
+                ("IPv6", "待测" if v6 is None else "无全局地址" if not v6 else f"{v6} 个候选地址"),
             ])
         return cells
 
@@ -700,6 +703,8 @@ class Hud:
             dns_value = "解析器地区符合"
         else:
             dns_value = "已取得解析器"
+        if not 0 <= time.time() - results["ts"] < 120:
+            return [("DNS 检测", "已过期 · 请复测"), ("WebRTC UDP", "已过期 · 请复测")]
         checked = _sample_time(results["ts"])
         dns_location = "\n".join(f"{row['ip']} {row['geo']}".rstrip() for row in resolvers)
         expected = "、".join(dns["expected"]) or "未配置"
@@ -726,10 +731,9 @@ class Hud:
         cells: list[tuple[str, str]] = []
 
         if not intl.get("client_ok"):
-            cells.append(("模式", "无客户端"))
+            cells.append(("模式", "未取得"))
         else:
-            mode = (intl.get("mode") or "?").upper()
-            cells.append(("模式", f"{mode}·{'TUN' if intl.get('tun') else 'SYS'}"))
+            cells.append(("接管方式", {1: "TUN 已开启", 0: "TUN 已关闭"}.get(intl.get("tun"), "未取得")))
 
         cells.append(("节点", _fit(intl.get("node") or "-", 28)))
 
@@ -747,22 +751,58 @@ class Hud:
                      ) if chrome["relay"] else "未运行"
             policy = "已写入" if chrome["chrome_policy"] else "未接入"
         cells.extend([("Chrome 转发", relay), ("Chrome 策略", policy)])
+        self._tip_text["节点"] = intl.get("node") or "未取得"
         self._tip_text["Chrome 转发"] = "本机转发由 Windows 登录项自动启动。异常时可右键修复。"
-        self._tip_text["Chrome 策略"] = "核对当前 Windows 用户的 Chrome 托管代理配置。"
+        self._tip_text["Chrome 策略"] = "当前用户的固定代理、QUIC 与 WebRTC 设置。实际连接需单独验证。"
 
         if self.detailed:
             jit = s.get("jitter")
             cells.append(("抖动", f"{jit} ms" if jit is not None else "-"))
-            loss = s.get("loss") or 0.0
-            cells.append(("丢包", f"{loss * 100:.1f}%"))
+            loss = s.get("loss")
+            cells.append(("探测失败率", f"{loss * 100:.1f}%" if loss is not None else "待测"))
             cells.append(("规则", f"{intl.get('rules') or 0} / {intl.get('nodes') or 0} 节点"))
             cells.append(("网卡", f"TUN {intl.get('tun_count') or 0} · {_ellipsis(intl.get('route_if') or '-', 12)}"))
+        if not intl.get("client_ok"):
+            cells = [(k, val if k.startswith("Chrome") else "未取得") for k, val in cells]
         return cells
+
+    def _draw_traffic(self, snap):
+        if snap.get("ts") == self._last_sample:
+            return
+        self._last_sample = snap.get("ts")
+        value = (snap.get("intl") or {}).get("down_bps")
+        self.traffic.delete("all")
+        if value is None:
+            self._history.clear()
+            return
+        self._history = [*self._history[-39:], value]
+        if len(self._history) > 1:
+            peak = max(1, max(self._history))
+            self.traffic.create_line(*[(92 - 2.3*i, 17 - 14*v/peak)
+                                       for i, v in enumerate(reversed(self._history))],
+                                     fill=ACCENT_3, width=1.6)
 
     def _render(self, s: dict):
         self._tip_text.clear()
         v = s.get("verdict") or {}
-        level = v.get("level", "ok")
+        level = v.get("level", "info")
+        if not v:
+            v = {"code": "waiting", "msg": "等待监控数据"}
+        chrome = self.environment.protection
+        if level in ("ok", "info") and chrome and not all(chrome.get(k) for k in ("relay", "protected", "ready", "chrome_policy")):
+            level = "warn"
+            v = {"code": "bridge", "msg": self.environment._default_message}
+        tests = self.environment.leak_results
+        if level in ("ok", "info") and tests.get("ts") and 0 <= time.time() - tests["ts"] < 120:
+            if tests["webrtc"]["public_udp"] or tests["dns"]["unexpected"]:
+                level = "warn"
+                v = {"code": "browser", "msg": "最近一次浏览器检测发现异常线索，查看 DNS 和 WebRTC 行"}
+        self._tip_text["verdict"] = v.get("msg", "")
+        if level == "ok" and not chrome:
+            level, v = "info", {"code": "unknown"}
+            self._tip_text["verdict"] = "等待本机 Chrome 配置状态"
+        if s.get("issues"):
+            self._tip_text["verdict"] += "\n后台异常：" + ", ".join(s["issues"])
         color = LEVEL_COLOR.get(level, LEVEL_COLOR["ok"])
         self._level = level
         self._level_color = color
@@ -772,8 +812,7 @@ class Hud:
             except (AttributeError, tk.TclError):
                 pass
 
-        self.rail.set_color(color, level == "ok")
-        self.rule.set_color(color)
+        self._draw_traffic(s)
         self.lbl_time.configure(text=time.strftime("%H:%M:%S"))
 
         intl_state = s.get("intl") or {}
@@ -783,9 +822,7 @@ class Hud:
             mode, "离线" if not client else "未知")
         self.mode_chip.set_state(mode_label, ACCENT if client else MUTED)
 
-        txt = f"{LEVEL_ICON.get(level, '')} {short_label(v.get('code'), level)}".strip()
-        if level != "ok" and v.get("code"):
-            txt += f" · {v['code']}"
+        txt = "主机观测正常" if level == "ok" else short_label(v.get("code"), level)
         self.verdict.set_state(color, txt)
 
         ext = self._ext_cells(s)
@@ -806,7 +843,7 @@ class Hud:
         # 关键项着色
         if (s.get("intl") or {}).get("client_ok") and (s.get("intl") or {}).get("tun") == 0:
             for rr in self.rows:
-                if rr["ik"].cget("text") == "模式":
+                if rr["ik"].cget("text") == "接管方式":
                     rr["iv"].configure(fg=LEVEL_COLOR["warn"])
         web_ok = (s.get("ext") or {}).get("web_ok")
         leaks = self.environment.leak_results
@@ -877,7 +914,8 @@ def launch(sampler, store=None, alpha: float = 0.92, detailed: bool = False,
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except Exception:
             pass
-        sampler.start(interval=interval)
+        if hasattr(sampler, "start"):
+            sampler.start(interval=interval)
         hud = Hud(sampler, store=store, alpha=alpha, detailed=detailed, auto_hide=auto_hide,
                   activation=(kernel, event))
         hud.run()

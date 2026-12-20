@@ -1,10 +1,4 @@
-"""Shared desktop window and control styling.
-
-Visual language "quiet signal": blue-black glass, one-pixel hairlines,
-a periwinkle accent with cyan→violet→magenta interaction gradients.
-Signal colors stay green / amber / red; everything is drawn with Tk
-primitives so the HUD keeps zero dependencies.
-"""
+"""深色桌面主题。颜色仅用于交互与状态，控件均由 Tk 绘制。"""
 from __future__ import annotations
 
 import ctypes
@@ -15,32 +9,30 @@ from tkinter import font as tkfont, ttk
 
 
 # ---------------------------------------------------------------- 色板
-BG = "#06070D"            # 窗口底色
-SURFACE = "#0B0D16"       # 面板
-PANEL = SURFACE
-PANEL_HI = "#111426"      # 悬停面板
-BORDER = "#1B2033"        # 发丝线
-BORDER_HI = "#2D3552"
-TEXT = "#E2E6F5"
-MUTED = "#8A93B2"
-DIM = "#525A78"
-ACCENT = "#7C8CFF"        # 主交互色：蓝紫
-ACCENT_2 = "#C06BFF"      # 紫红
-ACCENT_3 = "#54E0FF"      # 青蓝
-ACCENT_DEEP = "#4C5BD6"
-ACCENT_SOFT = "#141838"
+BG = "#10151D"
+SURFACE = PANEL = "#19212D"
+PANEL_HI = "#253447"
+BORDER = "#283342"
+BORDER_HI = "#384A60"
+TEXT = "#EFF3FA"
+MUTED = "#ABBACD"
+DIM = "#8496AE"
+ACCENT = "#88B9FF"
+ACCENT_2 = "#779BEE"
+ACCENT_3 = "#86E1D7"
+ACCENT_DEEP = "#4268AA"
+ACCENT_SOFT = "#203553"
 VIOLET = ACCENT_2
 HOVER = PANEL_HI
-INK = "#070812"           # 强调色上的深色文字
+INK = "#10151D"
 GLOW_STOPS = (ACCENT_3, ACCENT, ACCENT_2)
+OK = "#65DFB4"
+INFO = "#A6B7CD"
+WARN = "#FFC778"
+BAD = "#FF928E"
+LEAK = "#FF7084"
 
-OK = "#3FE0A8"
-INFO = "#6F7BA0"
-WARN = "#F2C46D"
-BAD = "#FF7A8A"
-LEAK = "#FF4D6D"
-
-UI = "Segoe UI"
+UI = "Microsoft YaHei UI"
 ICON = "Segoe UI Symbol"
 
 SWP_NOSIZE = 0x0001
@@ -283,7 +275,7 @@ class StatusChip(tk.Canvas):
     """标题栏右侧的判定胶囊。"""
 
     def __init__(self, parent, bg=BG):
-        super().__init__(parent, height=23, bg=bg, borderwidth=0, highlightthickness=0)
+        super().__init__(parent, height=28, bg=bg, borderwidth=0, highlightthickness=0)
         self.face = tkfont.Font(parent, font=(UI, 9, "bold"))
         self.color = ACCENT
         self.text = "…"
@@ -301,7 +293,7 @@ class StatusChip(tk.Canvas):
         if width < 8 or height < 8:
             return
         color = self.color
-        chamfered_surface(self, width, height, 5, mix(color, BG, 0.90),
+        rounded_surface(self, width, height, 10, mix(color, BG, 0.90),
                           mix(color, BG, 0.55))
         self.create_oval(10, height / 2 - 2.5, 15, height / 2 + 2.5,
                          fill=color, outline="")
@@ -313,7 +305,7 @@ class ModeChip(tk.Canvas):
     """标题栏里的代理模式胶囊：规则 / 全局 / 直连。"""
 
     def __init__(self, parent, bg=BG):
-        super().__init__(parent, height=21, bg=bg, borderwidth=0, highlightthickness=0)
+        super().__init__(parent, height=25, bg=bg, borderwidth=0, highlightthickness=0)
         self.face = tkfont.Font(parent, font=(UI, 8, "bold"))
         self.icon_face = tkfont.Font(parent, font=(ICON, 9, "bold"))
         self.text = "—"
@@ -332,65 +324,12 @@ class ModeChip(tk.Canvas):
         width, height = self.winfo_width() - 1, self.winfo_height() - 1
         if width < 10 or height < 8:
             return
-        chamfered_surface(self, width, height, 6, mix(self.color, BG, 0.90),
+        rounded_surface(self, width, height, 10, mix(self.color, BG, 0.90),
                           mix(self.color, BG, 0.52))
         self.create_text(9, height / 2, text="⇄", anchor="w", fill=self.color,
                          font=self.icon_face)
         self.create_text(24, height / 2, text=self.text, anchor="w",
                          fill=mix(self.color, TEXT, 0.35), font=self.face)
-
-
-class StatusRail(tk.Canvas):
-    """左侧信号灯条：正常时粉蓝紫渐变呼吸，异常时保持信号色。"""
-
-    def __init__(self, parent, width=3):
-        super().__init__(parent, width=width, height=1, bg=BG,
-                         borderwidth=0, highlightthickness=0)
-        self.color = ACCENT
-        self.normal = True
-        self.phase = 0.0
-        self.job = None
-        self.bind("<Configure>", lambda _event: self.redraw())
-        self.bind("<Destroy>", lambda _event: self._stop(), add="+")
-        self._tick()
-
-    def set_color(self, color, normal=False):
-        self.color, self.normal = color, normal
-        self.redraw()
-
-    def _tick(self):
-        try:
-            if not self.winfo_exists():
-                return
-            self.phase = (self.phase + 0.012) % 1.0
-            if self.winfo_ismapped():
-                self.redraw()
-            self.job = self.after(100, self._tick)
-        except tk.TclError:
-            self.job = None
-
-    def _stop(self):
-        if self.job is not None:
-            try:
-                self.after_cancel(self.job)
-            except tk.TclError:
-                pass
-            self.job = None
-
-    def redraw(self):
-        self.delete("all")
-        width, height = self.winfo_width(), self.winfo_height()
-        if width < 1 or height < 2:
-            return
-        breath = 0.55 + 0.45 * (0.5 + 0.5 * math.sin(2 * math.pi * self.phase))
-        for y in range(height):
-            if self.normal:
-                t = (y / max(1, height - 1) + self.phase * 0.12) % 1.0
-                base = ramp(t, (ACCENT_2, ACCENT, ACCENT_3))
-                color = mix(BG, base, 0.50 + 0.42 * breath)
-            else:
-                color = mix(BG, self.color, 0.90)
-            self.create_line(0, y, width, y, fill=color)
 
 
 class Card(tk.Canvas):
@@ -582,7 +521,7 @@ class Tooltip:
 
 
 class CommandButton(tk.Canvas):
-    """图标动作按钮：切角矩形、呼吸流光，悬停显示名称。"""
+    """文字操作按钮，悬停时显示完整说明。"""
 
     def __init__(self, parent, text, command, *, icon="", primary=False,
                  icon_only=False, tooltip=None, state="normal", font=(UI, 9),
@@ -596,7 +535,6 @@ class CommandButton(tk.Canvas):
         self.hot = False
         self.focused = False
         self.pressed = False
-        self.glow_phase = 0.0
         self.base = parent.cget("bg")
         self.face = tkfont.Font(parent, font=font)
         self.icon_face = tkfont.Font(parent, font=(ICON, icon_size, "bold"))
@@ -625,11 +563,6 @@ class CommandButton(tk.Canvas):
 
     config = configure
 
-    def set_glow(self, phase):
-        self.glow_phase = phase
-        if self.winfo_ismapped() and self.state != "disabled":
-            self.redraw()
-
     def _hover(self, value):
         self.hot = value
         self.redraw()
@@ -654,44 +587,17 @@ class CommandButton(tk.Canvas):
         width, height = self.winfo_width() - 1, self.winfo_height() - 1
         if width < 8 or height < 8:
             return
-        breath = 0.5 + 0.5 * math.sin(2 * math.pi * self.glow_phase)
+        face = ACCENT_SOFT if self.primary else PANEL
+        edge = face
+        ink = ACCENT if self.primary else TEXT
         if self.state == "disabled":
-            face, edge, icon_ink = PANEL, BORDER, DIM
-        elif self.primary:
-            face = mix(ACCENT_SOFT, ACCENT, 0.24 + 0.14 * breath) if (self.hot or self.pressed) else ACCENT_SOFT
-            edge = ACCENT if (self.hot or self.focused or self.pressed) else ACCENT_DEEP
-            icon_ink = mix(face, ACCENT, 0.62 + 0.30 * breath)
-        else:
-            face = mix(PANEL_HI, ACCENT, 0.10) if self.hot else PANEL
-            edge = ACCENT if (self.focused or self.hot) else BORDER
-            icon_ink = (mix(MUTED, ACCENT, 0.40 + 0.45 * breath) if self.hot
-                        else mix(MUTED, ACCENT, 0.08 + 0.16 * breath))
-        if self.pressed and self.state != "disabled":
-            face = mix(ACCENT_SOFT, ACCENT, 0.36)
-            edge = ACCENT
-            icon_ink = TEXT
-        chamfered_surface(self, width, height, 5, face, edge)
-        if self.state != "disabled":
-            if self.primary:
-                intensity = 0.48 + 0.32 * breath
-            elif self.hot or self.pressed or self.focused:
-                intensity = 0.70 + 0.28 * breath
-            else:
-                intensity = 0.24 + 0.18 * breath
-            paint_gradient(
-                self, 8, height - 2, width - 8, height - 1, vertical=False,
-                phase=self.glow_phase * 0.55, tag="sheen",
-                brightness=intensity, fade=face,
-            )
-        if self.icon_only:
-            self.create_text(width / 2, height / 2, text=self.icon, anchor="center",
-                             fill=icon_ink, font=self.icon_face)
-        else:
-            self.create_text(15, height / 2, text=self.icon, anchor="w",
-                             fill=icon_ink, font=self.icon_face)
-            text_x = 33 if self.icon else 15
-            self.create_text(text_x, height / 2, text=self.text, anchor="w",
-                             fill=TEXT, font=self.face)
+            ink = DIM
+        elif self.pressed or self.hot or self.focused:
+            face, edge, ink = PANEL_HI, ACCENT_DEEP, ACCENT
+        rounded_surface(self, width, height, 9, face, edge)
+        label = getattr(self, "caption", self.text)
+        self.create_text(width / 2, height / 2, text=self.icon if self.icon_only else label,
+                         fill=ink, font=self.icon_face if self.icon_only else self.face)
 
     def invoke(self):
         if self.state != "disabled":

@@ -1,5 +1,7 @@
 # 代理环境配置
 
+**v0.6.0 本机候选版** · 后台统一采样，浮窗按需读数。右上角切换精简和详情，悬停状态查看原因。模型离线时暂停发送。下方发布页版本以实际发布为准。
+
 使用官方 Clash Verge Rev。本机浮窗提供共用直连白名单、网络监控和环境助手。模型可选 Ollama 或 OpenAI 兼容的 HTTPS API。切换订阅时仍使用本机的共用白名单。
 
 Windows x64 用户可以从 [GitHub 发布页](https://github.com/JANE-Mar-K/proxy-environment-config/releases) 下载部署 ZIP，解压后双击 `Install.cmd`。首次部署和后续升级使用同一个入口。

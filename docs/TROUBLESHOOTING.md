@@ -1,5 +1,11 @@
 # 故障排查手册
 
+## v0.6.0 更新
+
+监控离线时先确认 na-monitor.pyw 进程和 data/logs/monitor.log，再检查数据库。出口变化请先核对节点和出口检测。选中模型不可用时恢复服务或手动改选。离线回归执行 Python 3.11+ 的 monitor-test.py 和 hud-test.py。
+
+## v0.5.0 基线
+
 基线为 `v0.5.0`（`6ff6e7e`）。先看浮窗的「Chrome 转发」「Chrome 策略」「采样时间」和操作反馈。记录 Windows、Verge 和套件版本，以及故障发生前的操作。分享记录前按 [安全边界](SECURITY.md#数据和凭据) 脱敏。
 
 ## 安装向导打不开，或总提示重新导入订阅

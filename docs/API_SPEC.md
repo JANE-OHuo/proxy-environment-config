@@ -1,5 +1,11 @@
 # 接口定义
 
+## v0.6.0 更新
+
+MonitorReader.snapshot 读取后台快照，request_external 返回请求是否登记。chrome_policy 检查当前用户固定代理、QUIC 和 WebRTC 三项。模型 ID 失效时暂停发送。仅本地模型额外获得最近一小时的成功采样数、不同出口数和告警记录数。
+
+## v0.5.0 基线
+
 基线为 `v0.5.0`（`6ff6e7e`）。维护时先确认调用边界。浮窗内部动作使用 Python 函数，本机网络接口则由 mihomo、转发器、临时检测服务和可选的 Ollama 各自提供。
 
 ## 浮窗进程内动作

@@ -130,9 +130,7 @@ def configured_models(include_hidden=False):
     hidden = set(preferences.get("hidden", []))
     visible = {name: entry for name, entry in choices.items() if name not in hidden}
     default = next((name for name in (preferences.get("default"), raw.get("default"))
-                    if name in visible and visible[name]["ready"]), None)
-    if default is None:
-        default = next((name for name, entry in visible.items() if entry["ready"]), None)
+                    if name in visible), None)
     return choices if include_hidden else visible, default
 
 

@@ -3,6 +3,7 @@ import argparse
 import ctypes
 from ctypes import wintypes
 import json
+import ipaddress
 import os
 from pathlib import Path
 import re
@@ -58,6 +59,28 @@ def restore():
     print("Managed Chrome settings restored.")
 
 
+TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
+
+
+def verify_trace(result, log, port):
+    if result.returncode or b"net::ERR_" in result.stderr:
+        raise ValueError("Chrome validation request failed")
+    match = re.search(rb"(?:^|[\n>])ip=([0-9a-fA-F:.]+)\r?(?:\n|<)", result.stdout)
+    if not match:
+        raise ValueError("Missing trace response")
+    ipaddress.ip_address(match[1].decode("ascii"))
+    data = json.loads(log.read_text(encoding="utf-8"))
+    events = data["events"]
+    types = data["constants"]["logEventTypes"]
+    jobs = {e["source"]["id"] for e in events if e["type"] == types["HTTP_STREAM_JOB_CONTROLLER"]
+            and e.get("params", {}).get("url") == TRACE_URL}
+    chains = [e.get("params", {}).get("proxy_chain") for e in events
+              if e["source"]["id"] in jobs and
+              e["type"] == types["HTTP_STREAM_JOB_CONTROLLER_PROXY_SERVER_RESOLVED"]]
+    if not chains or any(chain != f"[127.0.0.1:{port}]" for chain in chains):
+        raise ValueError("No matching managed Chrome proxy path for the trace request")
+
+
 def verify_browser():
     chrome = chrome_path()
     if not chrome.is_file():
@@ -69,16 +92,15 @@ def verify_browser():
             str(chrome), "--headless=new", f"--user-data-dir={root / 'profile'}",
             "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
             "--disable-component-update", "--disable-sync", "--disable-extensions",
-            f"--log-net-log={log}", "--dump-dom", "https://www.cloudflare.com/cdn-cgi/trace",
+            f"--log-net-log={log}", "--dump-dom", TRACE_URL,
         ], timeout=26, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
         if not log.is_file():
             raise ValueError("Chrome did not produce an isolated network log")
-        trace = log.read_text(encoding="utf-8", errors="strict")
         port = json.loads((STATE / "bundle" / "policy.json").read_text(encoding="utf-8"))["relay"]
-        if not re.search(rf'"(?:[^"\\]*127\.0\.0\.1:{port})(?:[^"\\]*)"', trace):
-            raise ValueError("Chrome did not use the installed local proxy")
-        if b"net::ERR_" in result.stderr:
-            raise ValueError("Chrome selected the local proxy but the validation request failed")
+        try:
+            verify_trace(result, log, port)
+        except (TypeError, KeyError, AttributeError, ValueError) as error:
+            raise ValueError("Chrome trace did not confirm the managed path") from error
         print("Independent Chrome profile used the managed local proxy.")
 
 
@@ -144,13 +166,15 @@ def elevate(action):
 def enable():
     if ctypes.windll.shell32.IsUserAnAdmin():
         raise ValueError("Open the regular desktop shortcut. Chrome verification runs as the standard user.")
-    if read_policy(winreg.HKEY_CURRENT_USER, settings()) != settings():
+    changed = read_policy(winreg.HKEY_CURRENT_USER, settings()) != settings()
+    if changed:
         elevate("configure")
     try:
         verify_browser()
     except Exception:
-        print("Browser verification failed. Windows may ask for approval to restore the previous settings.")
-        elevate("restore")
+        if changed:
+            print("Browser verification failed. Windows may ask for approval to restore the previous settings.")
+            elevate("restore")
         raise
 
 

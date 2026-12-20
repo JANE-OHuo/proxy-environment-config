@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections import deque
@@ -17,7 +18,7 @@ from collections import deque
 from .. import probe
 from .external import ExternalObserver
 from .internal import InternalObserver
-from .rules import LEVELS, judge
+from .rules import Verdict, judge
 from .store import Store
 
 LAT_TARGET = ("1.1.1.1", 443)
@@ -43,10 +44,16 @@ class Sampler:
 
         self._lat_ring: deque[int | None] = deque(maxlen=15)
         self._lat_ts = 0.0
-        self._ext_ts = 0.0
         self._ext_last: dict = {}
         self._node_prev: str | None = None
-        self._node_changed = False
+        self._generation = 0
+        self._sequence = 0
+        self._switch_until = 0.0
+        self._errors = {}
+        self._issues = set()
+        self._recovery_samples = 0
+        self._recovery_seq = None
+        self._alerting = False
 
         self._last_event: dict[str, float] = {}
         self._event_gap = 600.0
@@ -62,8 +69,8 @@ class Sampler:
         # 启动时顺手清理过期数据，避免库无限增长
         try:
             self.store.prune(self.keep_days)
-        except Exception:
-            pass
+        except Exception as exc:
+            self._fault("prune", exc)
 
         self.state: dict = {}
         self.lock = threading.Lock()
@@ -71,14 +78,32 @@ class Sampler:
         self._ext_now = threading.Event()
         self._thread: threading.Thread | None = None
 
-        # 启动时先把上次的外部视角结果从库里捞出来，浮窗不用等第一次联网探测
+        # A previous process's last good result is history, never a live check.
+
+    def _fault(self, operation, exc):
+        self._issues.add(operation)
+        now = time.monotonic()
+        if now - self._errors.get(operation, -1e9) >= 60:
+            logging.getLogger(__name__).warning("%s failed: %s", operation, type(exc).__name__)
+            self._errors[operation] = now
+
+    def _collect_external(self):
+        generation = self._generation
         try:
-            prev = self.store.latest_external()
-            if prev:
-                self._ext_last = prev
-                self._ext_ts = float(prev.get("ts") or 0)
-        except Exception:
-            pass
+            ext = self.ext.collect()
+        except Exception as exc:
+            ext = {"ts": time.time(), "probe_ok": 0, "probe_error": type(exc).__name__}
+        self._sequence += 1
+        ext["_sequence"] = self._sequence
+        ext["_generation"] = generation
+        ext["_failures"] = 0 if ext.get("probe_ok") else self._ext_last.get("_failures", 0) + 1
+        self._ext_last = ext
+        try:
+            self.store.add_external(ext)
+            self._issues.discard("external")
+        except Exception as exc:
+            self._fault("external", exc)
+        return ext
 
     # ---------------------------------------------------------- 延迟探针
     def _measure_delay(self) -> int | None:
@@ -110,20 +135,13 @@ class Sampler:
         while not self._stop.is_set():
             self._ext_now.clear()
             started = time.monotonic()
-            try:
-                ext = self.ext.collect()
-                try:
-                    self.store.add_external(ext)
-                finally:
-                    self._ext_last = ext
-                    self._ext_ts = ext["ts"]
-            except Exception:
-                pass
+            self._collect_external()
             if started - self._last_prune >= 86400:
                 try:
                     self.store.prune(self.keep_days)
-                except Exception:
-                    pass
+                    self._issues.discard("prune")
+                except Exception as exc:
+                    self._fault("prune", exc)
                 self._last_prune = time.monotonic()
             if not self._stop.is_set():
                 self._ext_now.wait(max(1.0, max(10.0, self.ext_interval) - (time.monotonic() - started)))
@@ -132,9 +150,10 @@ class Sampler:
         self._ext_now.set()
 
     def _lat_stats(self) -> dict:
-        vals = [v for v in self._lat_ring if v is not None]
-        total = len(self._lat_ring)
-        loss = (1 - len(vals) / total) if total else 0.0
+        samples = self._lat_ring.copy()
+        vals = [v for v in samples if v is not None]
+        total = len(samples)
+        loss = (1 - len(vals) / total) if total else None
         if not vals:
             return {"latency": None, "jitter": None, "loss": loss}
         jit = 0.0
@@ -157,44 +176,71 @@ class Sampler:
         # 内部
         intl = self.intl.collect(force_slow=force_slow)
 
-        # 节点变化检测（区分"主动切换"与"异常回落"）
-        node_now = intl.get("node")
-        if self._node_prev is not None and node_now != self._node_prev:
-            self._node_changed = True
-        self._node_prev = node_now
-        intl["_node_changed"] = self._node_changed
-
-        # 外部视角：默认读后台线程的缓存，绝不阻塞采样
-        ext = self._ext_last or {}
-        if force_ext:
-            try:
-                ext = self.ext.collect()
-                self._ext_last = ext
-                self._ext_ts = ext["ts"]
-                self.store.add_external(ext)
-            except Exception as exc:
-                ext = dict(ext)
-                ext["probe_error"] = f"{type(exc).__name__}: {exc}"
-                ext["probe_ok"] = 0
+        node = intl.get("node")
+        if node and self._node_prev and node != self._node_prev:
+            # Do not accept probes that were already in flight before the switch.
+            self._generation += 1
+            self._switch_until = time.monotonic() + 30
+            self.request_external()
+        if node:
+            self._node_prev = node
+        ext = self._collect_external() if force_ext else self._ext_last
+        if ext.get("probe_ok") and ext.get("_generation") == self._generation:
+            self._switch_until = 0
+        intl["_node_changed"] = time.monotonic() < self._switch_until
+        intl["_ttl"] = max(20, self.ext_interval * 2)
+        if self.store.consume_refresh():
+            self.request_external()
 
         # 落库内部采样（节流，避免每秒一行把库撑爆）
         if force_ext or (now - self._last_db_ts) >= self.db_interval:
             try:
                 self.store.add_internal(intl)
                 self._last_db_ts = now
-            except Exception:
-                pass
+                self._issues.discard("internal")
+            except Exception as exc:
+                self._fault("internal", exc)
 
         # 判定只记录「状态变化」，不再每秒写一条同样的结论
         from ..config import load_state
-        v = judge(ext, intl, self.s, load_state())
+        try:
+            state = load_state(strict=True)
+        except (OSError, ValueError):
+            state = None
+        v = judge(ext, intl, self.s, state)
+        if state is None and v.level in ("ok", "info"):
+            v = Verdict("warn", "config", "无法读取基线配置")
+        if self._issues and v.level in ("ok", "info"):
+            v = Verdict("warn", "storage", "观测记录异常，请查看本机日志")
+        if v.level in ("bad", "leak"):
+            self._alerting = True
+        if self._alerting:
+            if v.level != "ok":
+                self._recovery_samples = 0
+                self._recovery_seq = ext.get("_sequence")
+            elif ext.get("_sequence") != self._recovery_seq:
+                self._recovery_seq = ext.get("_sequence")
+                self._recovery_samples += 1
+            if self._recovery_samples >= 2:
+                self._alerting = False
+                self._recovery_samples = 0
+                if self.on_event:
+                    try:
+                        self.on_event("ok", "recovered", "连续两轮主机观测正常")
+                        self._issues.discard("notification")
+                    except Exception as exc:
+                        self._fault("notification", exc)
+            elif v.level == "ok":
+                v = Verdict("info", "recovering", "等待第二轮独立观测确认恢复")
         key = (v.level, v.code)
         if key != self._last_verdict_key:
             try:
                 self.store.add_verdict(v.level, v.code, v.msg, str(v.hits)[:800])
-            except Exception:
-                pass
-            self._last_verdict_key = key
+            except Exception as exc:
+                self._fault("verdict", exc)
+            else:
+                self._issues.discard("verdict")
+                self._last_verdict_key = key
             if v.hits:
                 self._maybe_event(v)
 
@@ -207,7 +253,8 @@ class Sampler:
             "latency": lat["latency"],
             "jitter": lat["jitter"],
             "loss": lat["loss"],
-            "ext_age": now - self._ext_ts if self._ext_ts else None,
+            "ext_age": max(0, now - ext["ts"]) if ext.get("ts") else None,
+            "issues": sorted(self._issues.copy()),
         }
         with self.lock:
             self.state = snap
@@ -222,22 +269,25 @@ class Sampler:
         self._last_event[v.code] = now
         try:
             self.store.add_event(v.level, v.code, v.msg)
-        except Exception:
-            pass
+            self._issues.discard("event")
+        except Exception as exc:
+            self._fault("event", exc)
         if self.on_event:
             try:
                 self.on_event(v.level, v.code, v.msg)
-            except Exception:
-                pass
+                self._issues.discard("notification")
+            except Exception as exc:
+                self._fault("notification", exc)
 
     # ---------------------------------------------------------- 线程
     def _loop(self, interval: float):
         while not self._stop.is_set():
             t0 = time.time()
             try:
-                self.tick()
-            except Exception:
-                pass
+                self.store.publish(self.tick())
+                self._issues.discard("publish")
+            except Exception as exc:
+                self._fault("publish", exc)
             dt = max(0.2, interval - (time.time() - t0))
             self._stop.wait(dt)
 
@@ -262,7 +312,7 @@ class Sampler:
 
 # ---------------------------------------------------------------- 格式化
 
-_UNITS = ["bps", "Kbps", "Mbps", "Gbps"]
+_UNITS = ["B/s", "KB/s", "MB/s", "GB/s"]
 
 
 def fmt_bps(bps: float | int | None) -> str:
@@ -274,5 +324,5 @@ def fmt_bps(bps: float | int | None) -> str:
         v /= 1000.0
         i += 1
     if i == 0:
-        return f"{int(v)} bps"
+        return f"{int(v)} B/s"
     return f"{v:.1f} {_UNITS[i]}"
