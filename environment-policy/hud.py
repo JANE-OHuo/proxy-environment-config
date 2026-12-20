@@ -4,6 +4,8 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 import time
+import sqlite3
+import logging
 import tkinter as tk
 from tkinter import font as tkfont
 
@@ -13,7 +15,9 @@ from .hud_style import (
     UI, WARN, EdgeTab, GradientRule, ModeChip, StatusChip, OK, Tooltip, clamp_window,
     configure_theme, monitor_bounds, place_window, round_window, window_handle, window_rect,
 )
-from .obs.rules import short_label
+from .obs.rules import short_label, prioritize
+from .hud_overview import Overview, clipped
+from .hud_style import dialog, Pill
 from .obs.sampler import fmt_bps
 
 FG = TEXT
@@ -116,6 +120,9 @@ class Hud:
         self.sampler = sampler
         self.store = store
         self.detailed = detailed
+        self.page = "details" if detailed else "home"
+        self.baseline_window = None
+        self.active_code = "waiting"
         self.auto_hide = auto_hide
         self.activation = activation
 
@@ -168,8 +175,8 @@ class Hud:
                 f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  启动 "
                         f"{self._w}x{self._h} dock={self.dock} "
                         f"collapsed={self.collapsed} detailed={self.detailed}\n")
-        except Exception:
-            pass
+        except OSError as exc:
+            logging.warning("HUD log unavailable: %s", type(exc).__name__)
 
     # ------------------------------------------------------------ 构建
     def _build(self):
@@ -184,35 +191,50 @@ class Hud:
         body.pack(side="left", fill="both", expand=True, padx=(13, 13), pady=(10, 10))
         self.body = body
 
-        # ---- 标题：时间 + 本地标记 + 模式胶囊 + 判定
         self.header = tk.Frame(body, bg=BG, cursor="fleur")
-        self.header.pack(fill="x", pady=(0, 7))
-        left = tk.Frame(self.header, bg=BG, cursor="fleur")
-        left.pack(side="left")
-        logo = tk.Canvas(left, width=29, height=28, bg=BG, highlightthickness=0, cursor="fleur")
-        logo.pack(side="left", padx=(0, 7))
-        for x, h, color in ((4, 7, ACCENT), (11, 17, ACCENT), (18, 11, ACCENT_3), (25, 21, ACCENT_3)):
-            logo.create_line(x, 24-h, x, 24, width=4, fill=color, capstyle="round")
-        tk.Label(left, text="网络状态", bg=BG, fg=TEXT, font=(UI, 12, "bold"),
-                 cursor="fleur").pack(side="left")
-        self.detail_button = tk.Button(self.header, text="精简", relief="flat", bd=0, padx=6,
-            bg=BG, fg=ACCENT, activebackground=PANEL, activeforeground=TEXT,
-            font=(UI, 9), cursor="hand2", command=self._toggle_detail)
-        self.detail_button.pack(side="right", padx=(12, 0))
-        self.lbl_time = tk.Label(self.header, text="--:--:--", bg=BG, fg=MUTED,
-                                 font=(self.font, FS_TIME), cursor="fleur")
-        self.lbl_time.pack(side="right", padx=(14, 0))
-        self.mode_chip = ModeChip(left)
-        self.mode_chip.pack(side="left", padx=(10, 0), pady=(2, 0))
-
-        self.verdict = StatusChip(self.header)
-        self.verdict.pack(side="right")
+        self.header.pack(fill="x", pady=(0, 6))
+        logo = tk.Canvas(self.header, width=28, height=28, bg=BG, highlightthickness=0)
+        logo.pack(side="left", padx=(2, 12))
+        for x, y, color in ((5, 15, ACCENT), (11, 8, ACCENT), (17, 12, ACCENT_3), (23, 4, ACCENT_3)):
+            logo.create_line(x, y, x, 24, width=4, fill=color, capstyle="round")
+        self.tabs = {}
+        self.tab_lines = {}
+        for page, title in (("home", "概览"), ("details", "详情"), ("assistant", "助手")):
+            group = tk.Frame(self.header, bg=BG)
+            group.pack(side="left", padx=2)
+            btn = tk.Button(group, text=title, font=(UI, 9, "bold"), command=lambda p=page: self.select(p),
+                            bg=BG, fg=MUTED, activebackground=PANEL_HI, activeforeground=TEXT,
+                            relief="flat", bd=0, highlightthickness=0, cursor="hand2", padx=12, pady=4)
+            btn.pack()
+            line = tk.Frame(group, bg=BG, height=2)
+            line.pack(fill="x", padx=11, pady=(0, 1))
+            self.tab_lines[page] = line
+            self.tabs[page] = btn
+        self.more = tk.Button(self.header, text="•••", font=("Segoe UI", 10, "bold"), bg=BG, fg=MUTED,
+            activebackground=PANEL_HI, activeforeground=TEXT, relief="flat", bd=0, cursor="hand2",
+            command=lambda: self._popup(self.more.winfo_rootx()-100,self.more.winfo_rooty()+30))
+        self.more.pack(side="right", padx=2)
+        Tooltip(self.more, lambda: "更多操作 · 出口基线、转发修复、贴边、退出")
+        self.lbl_time = tk.Label(self.header, bg=BG, fg=DIM, font=(self.font, 9))
+        self.lbl_time.pack(side="right", padx=10)
+        tk.Frame(body, bg=BORDER, height=1).pack(fill="x")
+        self.overview = Overview(body, self)
+        self.footer = tk.Frame(body, bg=BG)
+        self.verdict = StatusChip(self.footer)
+        self.verdict.pack(side="left")
+        self.verdict.configure(cursor="hand2")
+        self.verdict.bind("<Button-1>", lambda _: self.follow_issue())
         self.verdict_tip = Tooltip(self.verdict, lambda: self._tip_text.get("verdict"))
-        tk.Frame(body, bg=BORDER, height=1).pack(fill="x", pady=(3, 10))
+        self.issue_button = tk.Button(self.footer, text="查看详情", command=self.follow_issue,
+            bg=BG, fg=ACCENT, activebackground=BG, activeforeground=TEXT, relief="flat", bd=0,
+            font=(UI, 9), cursor="hand2")
+        self.issue_button.pack(side="right")
+        self.note = tk.Label(self.footer, text="", font=(UI, 9), bg=BG, fg=MUTED, anchor="w")
+        self.note.pack(side="left", fill="x", expand=True, padx=8)
 
         # ---- 观测网格
         self.grid = tk.Frame(body, bg=BG)
-        self.grid.pack(fill="both", expand=True)
+        self.grid.pack(fill="x")
         for col, w in ((0, self.key_w), (1, self.val_w), (3, self.key_w), (4, self.val_w)):
             self.grid.columnconfigure(col, minsize=w)
         self.grid.columnconfigure(2, minsize=COL_GAP)
@@ -254,38 +276,96 @@ class Hud:
             font=(UI, FS_SMALL), refresh_external=self._refresh_external,
         )
 
-    def _visible_rows(self) -> int:
-        return MAX_ROWS if self.detailed else 6
+    def _visible_rows(self):
+        return MAX_ROWS if self.detailed else 0
 
     def _relayout(self):
-        """按当前视图显示/隐藏行，并重算窗口尺寸。"""
-        self.detail_button.configure(text="精简" if self.detailed else "详情")
-        self.environment.set_detailed(self.detailed)
-        n = self._visible_rows()
-        for i, rr in enumerate(self.rows):
-            show = i < n
-            if show and not rr["shown"]:
-                for k in ("ek", "ev", "ik", "iv"):
-                    rr[k].grid()
-                rr["shown"] = True
-            elif not show and rr["shown"]:
-                for k in ("ek", "ev", "ik", "iv"):
-                    rr[k].grid_remove()
-                rr["shown"] = False
-
-        # 宽高都按实际内容实测：宽度不够会把右边那列裁掉（真实踩过）
-        try:
-            self.body.update_idletasks()
-            self.grid.update_idletasks()
-            req_w = max(self.grid.winfo_reqwidth(), self.body.winfo_reqwidth())
-            need = self.body.winfo_reqheight()
-        except Exception:
-            req_w = self.key_w * 2 + self.val_w * 2 + COL_GAP
-            need = 26 + 9 + 17 + n * 24
-
-        self._w = max(MIN_WIDTH, req_w + 34)
-        self._h = max(120, need + 24)
+        self.detailed = self.page == "details"
+        for key, btn in self.tabs.items():
+            btn.configure(fg=ACCENT_3 if key == self.page else MUTED)
+            self.tab_lines[key].configure(bg=ACCENT_3 if key == self.page else BG)
+        self.overview.pack_forget()
+        self.grid.pack_forget()
+        self.footer.pack_forget()
+        self.environment.hide_sections()
+        if self.page == "home":
+            self.overview.pack(fill="x")
+        elif self.detailed:
+            self.grid.pack(fill="x", pady=(12, 0))
+        self.environment.show_page(self.page)
+        self.footer.pack(fill="x", pady=(13, 1))
+        self.body.update_idletasks()
+        scale = self.root.winfo_fpixels("1i") / 96
+        self._w = max(440, round(410 * scale))
+        if self.detailed:
+            self._w = max(self._w, self.grid.winfo_reqwidth()+34, 610)
+        self._h = max(120, self.body.winfo_reqheight()+24)
         self._apply_size()
+
+    def select(self, page):
+        self.page = page
+        self._relayout()
+        self._clamp()
+        self._apply(*self._expanded_xy())
+        self._save_state()
+        self.refresh()
+
+    def follow_issue(self):
+        if self.active_code == "R07" or self.detailed and self.active_code == "ok":
+            self.open_baseline()
+        elif self.active_code == "bridge":
+            self.select("details")
+            self.environment.repair_relay()
+        elif self.active_code == "route":
+            self.environment.open_verge()
+        elif self.active_code == "offline":
+            self.start_monitor()
+        elif self.active_code == "browser" and self.detailed:
+            self.environment.check_leaks()
+        elif self.detailed:
+            self.environment.refresh_now()
+        else:
+            self.select("details")
+
+    def start_monitor(self):
+        from .config import ROOT
+        import sys, subprocess
+        try:
+            subprocess.Popen([str(Path(sys.executable).with_name("pythonw.exe")), "-B",
+                              str(ROOT / "na-monitor.pyw")], cwd=ROOT, close_fds=True)
+            self.note.configure(text="已请求启动监控")
+        except OSError:
+            self.note.configure(text="启动失败，请检查安装")
+
+    def open_baseline(self):
+        from .config import load_state
+        if self.baseline_window is not None and self.baseline_window.winfo_exists():
+            self.baseline_window.lift()
+            return
+        top, body = dialog(self.root, "主机出口基线")
+        self.baseline_window = top
+        try:
+            previous = load_state(strict=True).get("baseline_ip")
+            candidate = self.store.baseline_candidate()
+        except (ValueError, OSError, AttributeError, sqlite3.Error):
+            tk.Label(body, text="当前观测暂不可确认，请复测出口并排除其他异常。", bg=BG, fg=WARN).pack()
+            return
+        for label, value in (("已保存基线", previous or "未设置"), ("当前主机出口", candidate)):
+            tk.Label(body, text=label, font=(UI, 9), bg=BG, fg=MUTED).pack(anchor="w")
+            tk.Label(body, text=value, font=(self.font, 13), bg=BG, fg=TEXT).pack(anchor="w", pady=(1, 9))
+        msg = tk.Label(body, text="仅在确认这是预期出口后更新。不会更改代理或白名单。",
+                       font=(UI, 9), bg=BG, fg=WARN)
+        msg.pack(anchor="w", pady=5)
+        def confirm():
+            try:
+                self.store.confirm_baseline(previous, candidate)
+            except (OSError, ValueError, sqlite3.Error):
+                msg.configure(text="保存失败或观测已变化，请关闭后重新核对。")
+                return
+            top.destroy()
+            self.note.configure(text="基线已确认")
+        if previous != candidate:
+            Pill(body, "确认使用当前出口", confirm).pack(anchor="e", pady=(8, 0))
 
     # ------------------------------------------------------------ 窗口句柄
     def _hwnd(self):
@@ -310,7 +390,9 @@ class Hud:
     def _restore_pos(self):
         from .config import load_state
         state = load_state()
-        self.detailed = bool(state.get("hud_detailed", self.detailed))
+        self.page = state.get("hud_page", self.page)
+        if self.page not in self.tabs:
+            self.page = "home"
         if self.auto_hide:
             self.auto_hide = bool(state.get("hud_auto_dock", True))
         self.dock = state.get("hud_dock")
@@ -341,11 +423,11 @@ class Hud:
             st = load_state(strict=True)
             st["hud_pos"] = [self._x, self._y]
             st["hud_dock"] = self.dock
-            st["hud_detailed"] = self.detailed
+            st["hud_page"] = self.page
             st["hud_auto_dock"] = self.auto_hide
             save_state(st)
-        except Exception:
-            pass
+        except (OSError, ValueError) as exc:
+            logging.warning("Cannot persist HUD state: %s", type(exc).__name__)
 
     def _expand(self):
         if not self.collapsed:
@@ -414,8 +496,8 @@ class Hud:
                 u.SetWindowLongW(wintypes.HWND(hwnd), GWL_EXSTYLE, cur | WS_EX_TRANSPARENT | WS_EX_LAYERED)
             else:
                 u.SetWindowLongW(wintypes.HWND(hwnd), GWL_EXSTYLE, (cur & ~WS_EX_TRANSPARENT) | WS_EX_LAYERED)
-        except Exception:
-            pass
+        except OSError:
+            self._click_through = False
 
     def _poll(self):
         try:
@@ -435,7 +517,8 @@ class Hud:
                     self._apply_click_through(not inside)
             if inside and self.collapsed:
                 self._expand()
-            active = inside or self._dragging or self._menu_win is not None or self.environment.interaction_open()
+            active = (inside or self._dragging or self._menu_win is not None or self.environment.interaction_open()
+                      or (self.baseline_window is not None and self.baseline_window.winfo_exists()))
             if active or self.collapsed or not self.auto_hide or not self.dock or now < self._wake_until:
                 self._idle_since = None
             elif self._idle_since is None:
@@ -451,6 +534,7 @@ class Hud:
         def can_drag(widget):
             return widget.winfo_toplevel() == self.root and isinstance(
                 widget, (tk.Tk, tk.Frame, tk.Label),
+            ) or widget in (self.overview.hero, self.overview.stats
             )
 
         def press(e):
@@ -498,12 +582,7 @@ class Hud:
         self.root.bind("<Escape>", lambda e: self._close_menu())
 
     def _toggle_detail(self):
-        self.detailed = not self.detailed
-        self._relayout()
-        self._clamp()
-        self._apply(*self._expanded_xy())
-        self._save_state()
-        self.refresh()
+        self.select("home" if self.detailed else "details")
 
     # ------------------------------------------------------------ 自绘菜单
     def _popup(self, x: int, y: int):
@@ -513,7 +592,8 @@ class Hud:
             ("打开 Clash Verge", self.environment.open_verge),
             ("修复 Chrome 转发", self.environment.repair_relay),
             None,
-            ("切换 精简 / 详细", self._toggle_detail),
+            ("主机出口基线", self.open_baseline),
+            ("切换 概览 / 详情", self._toggle_detail),
             ("关闭贴边收起" if self.auto_hide else "开启贴边收起", self._toggle_auto_hide),
             ("取消点击穿透" if self._click_through else "开启点击穿透", self._toggle_click_through),
             None,
@@ -570,8 +650,8 @@ class Hud:
         try:
             top.grab_set()
             top.focus_force()
-        except Exception:
-            pass
+        except tk.TclError:
+            self._close_menu()
 
     def _close_menu(self):
         top = self._menu_win
@@ -622,6 +702,9 @@ class Hud:
         except Exception as exc:
             self.verdict.set_state(WARN, "显示异常")
             self._tip_text["verdict"] = type(exc).__name__
+            self._level = "warn"
+            self.active_code = "unknown"
+            self.issue_button.configure(text="查看详情  ›")
 
     def _refresh_tick(self):
         self.refresh()
@@ -747,9 +830,9 @@ class Hud:
         relay = "等待状态"
         policy = "等待状态"
         if chrome:
-            relay = ("就绪" if chrome["protected"] and chrome["ready"] else "转发在线 · 路由待就绪"
-                     ) if chrome["relay"] else "未运行"
-            policy = "已写入" if chrome["chrome_policy"] else "未接入"
+            relay = ("就绪" if chrome.get("protected") and chrome.get("ready") else "转发在线 · 路由待就绪"
+                     ) if chrome.get("relay") else "未运行"
+            policy = "已写入" if chrome.get("chrome_policy") else "未接入"
         cells.extend([("Chrome 转发", relay), ("Chrome 策略", policy)])
         self._tip_text["节点"] = intl.get("node") or "未取得"
         self._tip_text["Chrome 转发"] = "本机转发由 Windows 登录项自动启动。异常时可右键修复。"
@@ -784,25 +867,32 @@ class Hud:
 
     def _render(self, s: dict):
         self._tip_text.clear()
-        v = s.get("verdict") or {}
-        level = v.get("level", "info")
-        if not v:
-            v = {"code": "waiting", "msg": "等待监控数据"}
-        chrome = self.environment.protection
-        if level in ("ok", "info") and chrome and not all(chrome.get(k) for k in ("relay", "protected", "ready", "chrome_policy")):
-            level = "warn"
-            v = {"code": "bridge", "msg": self.environment._default_message}
-        tests = self.environment.leak_results
-        if level in ("ok", "info") and tests.get("ts") and 0 <= time.time() - tests["ts"] < 120:
-            if tests["webrtc"]["public_udp"] or tests["dns"]["unexpected"]:
-                level = "warn"
-                v = {"code": "browser", "msg": "最近一次浏览器检测发现异常线索，查看 DNS 和 WebRTC 行"}
-        self._tip_text["verdict"] = v.get("msg", "")
-        if level == "ok" and not chrome:
-            level, v = "info", {"code": "unknown"}
-            self._tip_text["verdict"] = "等待本机 Chrome 配置状态"
+        host = s.get("verdict") or {"level": "info", "code": "waiting", "msg": "等待后台快照"}
+        chrome = s.get("protection") if "protection" in s else self.environment.protection
+        if "protection" in s:
+            self.environment.protection = chrome or {}
+        if host["code"] in ("offline", "storage", "waiting") and not s.get("ts"):
+            if host["code"] in ("offline", "storage"):
+                self.environment.protection = {}
+            v = host
+        else:
+            evidence = host if host["code"] == "recovering" else s.get("host", host)
+            v = prioritize(evidence, chrome, self.environment.leak_results).to_dict()
+        level = v["level"]
+        self.active_code = code = v["code"]
+        self._tip_text["verdict"] = "\n".join(dict.fromkeys(
+            [v.get("msg", "")] + [hit["msg"] for hit in v.get("hits", [])]))
         if s.get("issues"):
             self._tip_text["verdict"] += "\n后台异常：" + ", ".join(s["issues"])
+        action = {"R07": "核对基线", "bridge": "修复转发", "route": "打开 Verge",
+                  "offline": "启动监控", "browser": "重新检测" if self.detailed else "查看详情",
+                  "ok": "出口基线" if self.detailed else "查看详情"}
+        self.issue_button.configure(text=action.get(code, "刷新检测" if self.detailed else "查看详情") + "  ›")
+        prompts = {"R07": "与已保存的出口不同", "bridge": "Chrome 转发已中断",
+                   "route": "请检查代理内核", "offline": "未收到后台快照", "ok": "最近一轮检测通过",
+                   "stale": "请重新检测出口", "browser": "请检查 DNS / UDP",
+                   "policy": "请检查 Chrome 设置", "R05": "连续多轮未成功"}
+        self.note.configure(text=prompts.get(code, ""), fg=MUTED if level in ("info","ok") else WARN)
         color = LEVEL_COLOR.get(level, LEVEL_COLOR["ok"])
         self._level = level
         self._level_color = color
@@ -815,22 +905,14 @@ class Hud:
         self._draw_traffic(s)
         self.lbl_time.configure(text=time.strftime("%H:%M:%S"))
 
-        intl_state = s.get("intl") or {}
-        client = bool(intl_state.get("client_ok"))
-        mode = (intl_state.get("mode") or "").lower()
-        mode_label = {"rule": "规则", "global": "全局", "direct": "直连"}.get(
-            mode, "离线" if not client else "未知")
-        self.mode_chip.set_state(mode_label, ACCENT if client else MUTED)
-
+        self.overview.update_sample(s)
         txt = "主机观测正常" if level == "ok" else short_label(v.get("code"), level)
         self.verdict.set_state(color, txt)
 
         ext = self._ext_cells(s)
         intl = self._int_cells(s)
-        for hit in v.get("hits", []):
-            if hit.get("code") == "R07":
-                self._tip_text["verdict"] = f"{hit['msg']}\n{self._tip_text['出口']}"
-                break
+        if code == "R07":
+            self._tip_text["verdict"] += "\n" + self._tip_text["出口"]
 
         for i, rr in enumerate(self.rows[: self._visible_rows()]):
             e = ext[i] if i < len(ext) else ("", "")
@@ -868,8 +950,8 @@ class Hud:
         self._save_state()
         try:
             self.root.destroy()
-        except Exception:
-            pass
+        except tk.TclError:
+            return
 
 
 _SHORT_ISP = {

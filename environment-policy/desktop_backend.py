@@ -56,6 +56,7 @@ def available_port(port):
 
 def snapshot():
     summary = {"mode": None, "ready": False, "tun": False, "relay": False, "protected": False, "chrome_policy": False}
+    summary["policy_expected"] = (USER_DATA / "chrome-policy-original.json").is_file()
     try:
         policy = installed_policy()
         summary["relay"] = available_port(policy["relay"])
@@ -66,6 +67,7 @@ def snapshot():
                 with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Policies\Google\Chrome") as key:
                     chrome = json.loads(winreg.QueryValueEx(key, "ProxySettings")[0])
                     summary["chrome_policy"] = (
+                        isinstance(chrome, dict) and
                         winreg.QueryValueEx(key, "QuicAllowed")[0] == 0 and
                         winreg.QueryValueEx(key, "WebRtcIPHandling")[0] == "disable_non_proxied_udp" and
                         chrome.get("ProxyMode") == "fixed_servers" and
@@ -95,6 +97,31 @@ def https_proxy(port, host, target_port=443, credentials=None, timeout=9):
     return conn
 
 
+def local_history(hours):
+    import sqlite3
+    from agent.obs.store import MonitorReader
+    from agent.obs.rules import RULES_SHORT
+    try:
+        reader = MonitorReader()
+        with closing(reader._conn()):
+            history = reader.history(hours)
+    except sqlite3.Error:
+        raise ValueError("观测库暂不可读") from None
+    if not history["samples"]:
+        return {"answer": "这段时间没有成功的主机出口采样。"}
+    from time import strftime, localtime
+    since = strftime("%m-%d %H:%M", localtime(history["observed_from"]))
+    lines = [f"近 {hours} 小时  ·  首条有效记录 {since}",
+             f"成功采样 {history['samples']} 次，观察到出口变化 {history['changes']} 次。"]
+    if history["recent"]:
+        lines.append("最近变化及附近的观测（时间接近不能证明因果）")
+        for item in history["recent"]:
+            lines.append(item["time"] + "   " + ("、".join(item["nearby"]) or "未见节点或模式切换记录"))
+    for code, n in history["warnings"].items():
+        lines.append(f"{RULES_SHORT.get(code, code)}  ·  进入该状态 {n} 次")
+    return {"answer": "\n".join(lines)}
+
+
 def observation_summary():
     """Only return coarse diagnostics. Never export raw samples, IPs, nodes or error strings."""
     import sqlite3
@@ -102,18 +129,19 @@ def observation_summary():
         from agent.obs.store import MonitorReader
         reader = MonitorReader()
         snap = reader.snapshot()
-        code = snap["verdict"]["code"]
-        if code in {"storage", "offline"}:
-            return {"available": False}
+        code = snap.get("host", snap["verdict"])["code"]
         since = time() - 3600
         with closing(reader._conn()) as conn:
+            if code in {"storage", "offline"}:
+                return {"available": False}
+            history = reader.history(24)
             samples, exits = conn.execute(
                 "SELECT count(*), count(DISTINCT ip) FROM external_samples WHERE ts>=? AND probe_ok=1",
                 (since,)).fetchone()
             changes = conn.execute(
                 "SELECT count(*) FROM verdicts WHERE ts>=? AND level IN ('bad','leak','warn')",
                 (since,)).fetchone()[0]
-        return {"available": True, "host_verdict": code, "host_age_s": snap.get("ext_age"),
+        return {"available": True, "last_24h": history, "host_verdict": code, "host_age_s": snap.get("ext_age"),
                 "hour_successes": samples, "hour_distinct_exits": exits, "hour_warning_entries": changes}
     except (ImportError, OSError, KeyError, TypeError, ValueError, sqlite3.Error):
         return {"available": False}
@@ -131,6 +159,7 @@ def chat(body):
     message = (
         "你是 Windows 代理环境助手。用清晰中文，区分实测与推测，只提供诊断建议。"
         "你没有工具执行权限，外部 IP 未探测时不能声称无泄漏。"
+        "出口变化与附近节点或模式变化仅代表时间相关。按实际采样范围回答，缺失历史时不要推断。"
         "以下是当前本机状态，不含凭据："
         + json.dumps(status, ensure_ascii=False)
     )

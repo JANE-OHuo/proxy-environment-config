@@ -98,8 +98,8 @@ def load_toml(path: Path, default: dict) -> dict:
     try:
         with path.open("rb") as f:
             return _deep_merge(default, tomllib.load(f))
-    except Exception:
-        return default
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Cannot load {path.name}: {type(exc).__name__}") from exc
 
 
 def _dump_toml(data: dict, prefix: str = "") -> str:

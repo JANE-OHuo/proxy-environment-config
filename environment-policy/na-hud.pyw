@@ -10,4 +10,4 @@ from agent.hud import launch
 from agent.obs.store import MonitorReader
 
 reader = MonitorReader()
-launch(reader, reader, alpha=0.98, detailed=True)
+launch(reader, reader, alpha=1.0, detailed=False)

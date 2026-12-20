@@ -110,6 +110,84 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual((state / "chrome-bridge.py").read_text(), "# old")
         self.assertEqual(conf.read_text(), "# user")
 
+    def test_versions_and_drift(self):
+        mod = runpy.run_path(str(HERE / "install-desktop.py"))
+        agent, state = self.root / "agent", self.root / "state"
+        mod["install"](agent, state)
+        hud = agent / "src/agent/hud.py"
+        hud.write_text("# old", encoding="utf-8")
+        old = mod["current_release"](agent, state)
+        new = mod["archive"](agent, state, mod["VERSION"], bundled=True)
+        for target, previous in [(new, old), (old, new), (new, old)]:
+            mod["install"](agent, state, target)
+            mod["activate"](state, target, previous)
+            self.assertEqual(mod["current_release"](agent, state), target)
+            self.assertEqual(hud.read_text(encoding="utf-8") == "# old", target == old)
+        hud.write_text("# independent edit")
+        with self.assertRaises(ValueError):
+            mod["current_release"](agent, state)
+        (state / "versions" / old / "0").write_text("broken")
+        with self.assertRaises(ValueError):
+            mod["resolve_release"](agent, state, old)
+
+    def test_baseline_confirmation_and_history(self):
+        self.ext.update(ip="192.0.2.7")
+        self.db.publish(self.sp.tick(force_ext=True))
+        ip = self.reader.baseline_candidate()
+        with patch.object(config, "save_state") as save:
+            with self.assertRaises(ValueError):
+                self.reader.confirm_baseline("192.0.2.1", "192.0.2.6")
+            save.assert_not_called()
+            self.reader.confirm_baseline("192.0.2.1", ip)
+            self.assertEqual(save.call_args.args[0]["baseline_ip"], ip)
+        now = time.time()
+        self.db.add_external(dict(self.ext, ts=now-60, ip="192.0.2.1"))
+        self.db.add_internal(dict(self.intl, ts=now-40, node="B"))
+        history = self.reader.history(1)
+        self.assertEqual(history["changes"], 1)
+        self.assertIn("节点变化", history["recent"][0]["nearby"])
+        self.assertNotIn("192.0.2", str(history))
+        import desktop_backend
+        with patch("agent.obs.store.MonitorReader", side_effect=lambda: MonitorReader(self.db.path)):
+            answer = desktop_backend.local_history(1)["answer"]
+        self.assertGreaterEqual(len(answer.splitlines()), 3)
+        self.assertNotIn("192.0.2", answer)
+
+    def test_chrome_priority_and_recovery(self):
+        from agent.obs.rules import prioritize
+        module = runpy.run_path(str(HERE / "na-monitor.pyw"))
+        status = dict(relay=True, protected=True, ready=True, chrome_policy=True)
+        guard = module["Protection"](lambda: status.copy(), lambda *args: self.events.append(args))
+        guard.poll()
+        status.update(relay=False)
+        guard.poll()
+        guard.poll()
+        warning = dict(level="warn", code="R07", msg="IP changed")
+        result = prioritize(warning, guard.read())
+        self.assertEqual(result.code, "bridge")
+        self.assertEqual(len(result.hits), 2)
+        self.assertEqual(len(self.events), 1)
+        status.update(relay=True)
+        guard.poll()
+        self.assertEqual(len(self.events), 1)
+        guard.poll()
+        self.assertEqual(self.events[-1][1], "bridge_restored")
+        status.update(chrome_policy=False)
+        guard.poll()
+        self.assertEqual(self.events[-1][1], "policy")
+
+    def test_supervisor_limits(self):
+        module = runpy.run_path(str(HERE / "na-monitor.pyw"))
+        child = Mock()
+        child.wait.return_value = 1
+        delays = []
+        module["supervise"](lambda:child, lambda *args:self.events.append(args), sleep=delays.append)
+        self.assertEqual(delays, [2, 5, 15])
+        self.assertEqual(self.events[-1][1], "offline")
+        child.wait.side_effect = [1,0]
+        module["supervise"](lambda:child, lambda *args:self.events.append(args), sleep=delays.append)
+        self.assertEqual(delays[-1], 2)
+
     def test_chrome_proof(self):
         module = runpy.run_path(str(HERE/"chrome-policy.py"))
         check = module["verify_trace"]

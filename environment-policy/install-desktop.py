@@ -18,9 +18,9 @@ def managed_files(agent, state):
         rel = module.relative_to(shipped)
         target = agent / "src" / "agent" / rel
         yield module, target
-    for name in ("hud.py", "hud_environment.py", "hud_style.py"):
+    for name in ("hud.py", "hud_environment.py", "hud_style.py", "hud_overview.py", "orbit.png", "core_http.py"):
         yield HERE / name, agent / "src" / "agent" / name
-    for name in ("desktop_backend.py", "desktop_models.py", "browser_probe.py", "chrome-policy.py",
+    for name in ("core_http.py", "desktop_backend.py", "desktop_models.py", "browser_probe.py", "chrome-policy.py",
                  "global_whitelist.py", "startup_recovery.py", "chrome-bridge.py", "host-setup.py"):
         yield HERE / name, state / name
     for name in ("na-hud.pyw", "na-monitor.pyw", "verge-hud.bat"):
@@ -59,15 +59,98 @@ def rollback(folder, agent, state):
             dest.unlink(missing_ok=True)
 
 
-def install(agent, state):
+VERSION = "0.9.0"
+
+
+def release_files(agent, state):
+    legacy = (agent / "src/agent/daemon.py").exists()
+    for src, dest in managed_files(agent, state):
+        if legacy and src.is_relative_to(HERE / "monitor") and dest.exists():
+            if src.name not in {"config.py", "clashapi.py", "external.py", "rules.py", "sampler.py", "store.py"}:
+                continue
+        yield src, dest
+
+
+def release_id(version, files):
+    return version + "-" + hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def archive(agent, state, version, *, bundled=False):
+    root = state / "versions"
+    root.mkdir(parents=True, exist_ok=True)
+    inputs = {str(dest): src if bundled else dest for src, dest in release_files(agent, state)}
+    files = {dst: digest(path) for dst, path in inputs.items()}
+    if bundled and None in files.values():
+        raise ValueError("程序包缺少必要组件")
+    name = release_id(version, files)
+    if not (root / name).exists():
+        with tempfile.TemporaryDirectory(dir=root) as work:
+            folder = Path(work) / "staged"
+            folder.mkdir()
+            for idx, src in enumerate(inputs.values()):
+                if src.is_file():
+                    shutil.copyfile(src, folder / str(idx))
+            (folder / "release.json").write_text(json.dumps({"version": version, "files": files}),
+                                                  encoding="utf-8")
+            folder.rename(root / name)
+    resolve_release(agent, state, name)
+    return name
+
+
+def resolve_release(agent, state, name):
+    root = (state / "versions").resolve()
+    folder = (root / name).resolve()
+    if folder.parent != root or folder.name != name:
+        raise ValueError("Invalid release path")
+    meta = json.loads((folder / "release.json").read_text(encoding="utf-8"))
+    if release_id(meta["version"], meta["files"]) != name:
+        raise ValueError("Release manifest mismatch")
+    if set(meta["files"]) != {str(dest) for _, dest in release_files(agent, state)}:
+        raise ValueError("The managed file list or installation location changed")
+    result = []
+    for idx, (target, expected) in enumerate(meta["files"].items()):
+        src = folder / str(idx)
+        if digest(src) != expected:
+            raise ValueError("Release integrity check failed: " + Path(target).name)
+        result.append((src, Path(target)))
+    return result
+
+
+def current_release(agent, state):
+    record = state / "current.json"
+    if record.is_file():
+        active = json.loads(record.read_text(encoding="utf-8"))["active"]
+        for src, dest in resolve_release(agent, state, active):
+            if digest(src) != digest(dest):
+                raise ValueError("本机程序存在独立修改，请先核对：" + dest.name)
+        return active
+    if all((agent/name).exists() for name in ("na-monitor.pyw","na-hud.pyw")):
+        return archive(agent, state, "previous")
+    return None
+
+
+def activate(state, active, previous):
+    record = state / "current.json"
+    if active == previous and record.exists():
+        return
+    with tempfile.NamedTemporaryFile(dir=state, delete=False) as out:
+        tmp = Path(out.name)
+        out.write(json.dumps({"active": active, "previous": previous}).encode())
+    try:
+        os.replace(tmp, record)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def install(agent, state, release=None):
     state.mkdir(parents=True, exist_ok=True)
     changes = []
-    for source, dest in managed_files(agent, state):
-        if source.is_relative_to(HERE / "monitor") and dest.exists() and (agent / "src/agent/daemon.py").exists():
-            if source.name not in {"config.py", "external.py", "rules.py", "sampler.py", "store.py"}:
-                continue  # A legacy Agent owns its own drivers and CLI.
-        if source.suffix in (".py", ".pyw"):
+    pairs = resolve_release(agent, state, release) if release else release_files(agent, state)
+    for source, dest in pairs:
+        if source.exists() and dest.suffix in (".py", ".pyw"):
             compile(source.read_bytes(), str(source), "exec")
+        elif not source.exists() and not release:
+            raise FileNotFoundError(source)
         before, after = digest(dest), digest(source)
         if before != after:
             changes.append((source, dest, {"path": str(dest), "before": before, "after": after}))
@@ -87,7 +170,10 @@ def install(agent, state):
         for source, dest, item in changes:
             if digest(dest) != item["before"]:
                 raise ValueError("Component changed during installation: " + dest.name)
-            replace_file(source, dest)
+            if item["after"] is None:
+                dest.unlink(missing_ok=True)
+            else:
+                replace_file(source, dest)
             if digest(dest) != item["after"]:
                 raise OSError("Component verification failed: " + dest.name)
     except Exception:
@@ -104,6 +190,8 @@ if __name__ == "__main__":
     if os.name != "nt":
         parser.error("The desktop companion requires Windows.")
     state = Path(os.environ["LOCALAPPDATA"]) / "ClashEnvironment"
+    if (state / "current.json").exists():
+        parser.error("Use Install.cmd to upgrade or Versions.cmd to switch a managed installation.")
     if args.rollback:
         folder = args.rollback.resolve()
         if folder.parent != (state / "rollback").resolve():

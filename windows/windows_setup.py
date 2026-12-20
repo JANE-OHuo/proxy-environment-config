@@ -163,6 +163,7 @@ $shortcut.Save()
 STOP_COMPANIONS = r"""
 $ErrorActionPreference = 'Stop'
 $scripts = @('na-hud.pyw','na-monitor.pyw') | ForEach-Object { Join-Path $env:CLASH_SETUP_AGENT $_ }
+$parents = @()
 foreach ($item in Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'") {
     if ($env:CLASH_SETUP_LEGACY -and $item.ProcessId -eq $env:CLASH_SETUP_DAEMON_PID -and
         $item.CommandLine -match ' -B -m agent daemon\s*$') {
@@ -177,16 +178,28 @@ foreach ($item in Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'") {
             $command.EndsWith(' ' + $script, 'OrdinalIgnoreCase')) {
             $running = Get-Process -Id $item.ProcessId -ErrorAction SilentlyContinue
             if ($running) {
+                if ($script -eq $scripts[1]) { $parents += $item.ProcessId }
                 Stop-Process -InputObject $running
                 if (!$running.WaitForExit(8000)) { throw 'The running companion did not exit.' }
             }
         }
     }
 }
+# A worker owns the database write loop until it observes its parent's exit.
+if ($parents.Count) {
+    foreach ($item in Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'") {
+        if ($item.ParentProcessId -notin $parents) { continue }
+        $pattern = '(?i)(?:^|\s)"?' + [regex]::Escape($scripts[1]) + '"?\s+--worker\s+' + $item.ParentProcessId + '\s*$'
+        if ($item.CommandLine -match $pattern) {
+            $worker = Get-Process -Id $item.ProcessId -ErrorAction SilentlyContinue
+            if ($worker -and !$worker.WaitForExit(8000)) { throw 'The sampling worker did not exit.' }
+        }
+    }
+}
 """
 
 
-def install_companion(agent, state, verge, *, keep_shortcuts=False):
+def install_companion(agent, state, verge, *, keep_shortcuts=False, release=None):
     pythonw = Path(sys.executable).with_name("pythonw.exe")
     legacy = legacy_monitor(agent)
     pid_file = agent / "data/daemon.pid"
@@ -197,6 +210,9 @@ def install_companion(agent, state, verge, *, keep_shortcuts=False):
                CLASH_SETUP_LEGACY=" --skip-monitor" if legacy else "")
     shell = [str(POWERSHELL), "-NoProfile", "-NonInteractive", "-Command"]
     desktop = load_script("install-desktop")
+    previous = desktop.current_release(agent, state)
+    target = release or desktop.archive(agent, state, desktop.VERSION, bundled=True)
+    desktop.resolve_release(agent, state, target)
     old_launcher = legacy.read_bytes() if legacy else None
     replacement = None
     if legacy:
@@ -206,7 +222,7 @@ def install_companion(agent, state, verge, *, keep_shortcuts=False):
     folder = None
     subprocess.run([*shell, STOP_COMPANIONS], env=env, check=True)
     try:
-        folder = desktop.install(agent, state)
+        folder = desktop.install(agent, state, target)
         if legacy and replacement != old_launcher:
             if not folder:
                 from uuid import uuid4
@@ -227,6 +243,10 @@ def install_companion(agent, state, verge, *, keep_shortcuts=False):
         (state / "agent-root.txt").write_text(str(agent), encoding="utf-8")
         if not keep_shortcuts:
             subprocess.run([*shell, SHORTCUTS], env=env, check=True)
+        for source, dest in desktop.resolve_release(agent, state, target):
+            if desktop.digest(source) != desktop.digest(dest):
+                raise ValueError("部署核验失败：" + dest.name)
+        desktop.activate(state, target, previous)
     except Exception:
         subprocess.run([*shell, STOP_COMPANIONS], env=env, check=True)
         if folder:
@@ -316,10 +336,38 @@ def deploy(parent):
                         + browser_status, parent=parent)
 
 
+def switch_version(parent):
+    from tkinter import simpledialog
+    host = load_script("host-setup")
+    state = host.STATE
+    record = state / "current.json"
+    if not record.is_file():
+        raise ValueError("尚未建立本机版本记录。")
+    meta = json.loads(record.read_text(encoding="utf-8"))
+    names = sorted(p.name for p in (state / "versions").iterdir()
+                   if p.is_dir() and (p / "release.json").is_file() and p.name != meta["active"])
+    if not names:
+        raise ValueError("没有其他本机程序版本。")
+    options = "\n".join(f"{i+1}. {name}" for i, name in enumerate(names))
+    index = simpledialog.askinteger(TITLE, f"当前版本 {meta['active']}\n选择要切换的版本编号：\n{options}",
+                                    minvalue=1, maxvalue=len(names), parent=parent)
+    if index is None:
+        return
+    agent, verge = read_path(state/"agent-root.txt"), find_verge(state)
+    if not agent or not verge:
+        raise ValueError("请先核对安装路径。")
+    if messagebox.askokcancel(TITLE, "将重启监控与浮窗。保留用户数据，运行中转发器下次启动时切换。", parent=parent):
+        install_companion(agent, state, verge, keep_shortcuts=True, release=names[index-1])
+        messagebox.showinfo(TITLE, "程序版本已切换。", parent=parent)
+
+
 def main():
     root = tk.Tk()
     root.withdraw()
     try:
+        if "--versions" in sys.argv:
+            switch_version(root)
+            return 0
         if messagebox.askokcancel(TITLE, "安装或更新 Clash 代理环境套件。\n\n"
                                   "首次安装请准备自己的 Clash 订阅。", parent=root):
             deploy(root)

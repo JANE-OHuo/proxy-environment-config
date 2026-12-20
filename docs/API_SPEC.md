@@ -1,6 +1,10 @@
 # 接口定义
 
-## v0.6.0 更新
+## v0.9.0 更新
+
+MonitorReader.history(hours) 支持 1、6、24 小时，返回成功采样数、首次成功时间、出口变化次数、最近 6 次变化和告警记录计数。助手快捷键直接使用 local_history(1) 和 local_history(24)，仅本地模型自动获得最近 24 小时的汇总。confirm_baseline(previous, candidate) 在保存前重新检查基线和当前观测。
+
+## v0.6.0 更新（历史）
 
 MonitorReader.snapshot 读取后台快照，request_external 返回请求是否登记。chrome_policy 检查当前用户固定代理、QUIC 和 WebRTC 三项。模型 ID 失效时暂停发送。仅本地模型额外获得最近一小时的成功采样数、不同出口数和告警记录数。
 

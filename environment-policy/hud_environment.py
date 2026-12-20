@@ -1,7 +1,6 @@
 """Compact controls for the local Verge environment.
 
-Order on screen: observation (owned by hud.py) → commands → status → agent.
-Commands stay visible in compact mode; status and agent are detailed-only.
+The details and assistant pages share model settings, feedback and a request queue.
 """
 from __future__ import annotations
 
@@ -43,9 +42,11 @@ def _backend():
 
 def _request(action, body):
     backend, models = _backend()
+    if action == "/history":
+        return backend.local_history(body["hours"])
     if action == "/status":
         choices, default = models.model_options()
-        return {"status": backend.snapshot(), "models": choices, "default": default}
+        return {"models": choices, "default": default}
     if action == "/chat":
         return backend.chat(body)
     if action == "/settings":
@@ -93,9 +94,8 @@ class EnvironmentPane:
         self._build_status(bg, muted)
         self.chat = tk.Frame(parent, bg=bg)
         self._build_chat(bg, fg, font)
-        self._pack_sections()
+        self.page = "home"
 
-        self.actions.after(1, self.refresh)
         self.actions.after(100, self._drain)
         self.actions.after(5000, self._tick)
 
@@ -148,10 +148,10 @@ class EnvironmentPane:
         ask = tk.Frame(self.chat, bg=bg)
         ask.pack(fill="x")
         self.model_wrap = tk.Frame(ask, bg=bg)
-        self.model_wrap.pack(side="left")
+        self.model_wrap.pack(side="top", fill="x", pady=(0, 8))
         self.model = ttk.Combobox(self.model_wrap, state="readonly", width=30,
                                   font=font, style="Hud.TCombobox")
-        self.model.pack()
+        self.model.pack(fill="x", expand=True)
         self.model.update_idletasks()
         glyph_h = max(20, self.model.winfo_reqheight() + 2)
         self.model_glyph = tk.Canvas(self.model_wrap, width=24, height=glyph_h, bg=PANEL,
@@ -173,7 +173,7 @@ class EnvironmentPane:
             self._clear_model_selection))
 
         self.field = tk.Frame(ask, bg=BORDER)
-        self.field.pack(side="left", fill="x", expand=True, padx=7)
+        self.field.pack(fill="x", expand=True)
         inner = tk.Frame(self.field, bg=PANEL)
         inner.pack(fill="both", expand=True, padx=1, pady=1)
         self.prompt = tk.Entry(inner, font=font, bg=PANEL, fg=fg, relief="flat",
@@ -208,7 +208,7 @@ class EnvironmentPane:
             fill="x", padx=11, pady=(5, 0))
         body = tk.Frame(shell, bg=PANEL)
         body.pack(fill="both", expand=True, padx=11, pady=(7, 9))
-        self.answer = tk.Text(body, height=4, width=1, wrap="word", font=font,
+        self.answer = tk.Text(body, height=8, width=1, wrap="word", font=font,
                               bg=PANEL, fg=fg, relief="flat", borderwidth=0, padx=0, pady=0,
                               selectbackground="#232A52", selectforeground=TEXT,
                               highlightthickness=0, state="disabled")
@@ -216,10 +216,18 @@ class EnvironmentPane:
         self.answer.configure(yscrollcommand=self.scroll.set)
         self.scroll.pack(side="right", fill="y", padx=(8, 0))
         self.answer.pack(side="left", fill="both", expand=True)
-        self._show_answer(PLACEHOLDER)
+        self._show_answer("可直接提问，或查看下方的本机记录。\n\n例如，最近一天出口变过几次？\n切换节点时有没有出现异常？")
+        links = tk.Frame(self.chat, bg=bg)
+        links.pack(fill="x", pady=(9, 0))
+        for title, fn in (("近 1 小时", lambda: self.history(1)), ("近 24 小时", lambda: self.history(24)),
+                          ("模型设置", self.open_model_settings)):
+            tk.Button(links, text=title, command=fn, bg=PANEL, fg=ACCENT, activebackground=BORDER,
+                      activeforeground=TEXT, relief="flat", bd=0, padx=6, pady=5,
+                      font=font, cursor="hand2").pack(side="left", expand=True, fill="x", padx=2)
 
     def _select_model(self, _event=None):
         self.preferred = self.models.get(self.model.get())
+        self.refresh()
         self.ask.configure(state="normal" if self.preferred and "/chat" not in self.pending else "disabled")
         self._clear_model_selection()
 
@@ -259,19 +267,24 @@ class EnvironmentPane:
             self.hint.place_forget()
 
     # ------------------------------------------------------------ 显示模式
-    def _pack_sections(self):
-        self.actions.pack(fill="x", after=self.monitor, pady=(8, 0))
-        self.status.pack(fill="x", after=self.actions, pady=(8, 0))
-        if self.detailed:
-            self.chat.pack(fill="x", after=self.status, pady=(9, 0))
-        else:
-            self.chat.pack_forget()
+    def hide_sections(self):
+        for panel in (self.actions, self.status, self.chat):
+            panel.pack_forget()
 
-    def set_detailed(self, value):
-        if self.detailed == value:
-            return
-        self.detailed = value
-        self._pack_sections()
+    def show_page(self, page):
+        self.page = page
+        if page == "details":
+            self.actions.pack(fill="x")
+            self.status.pack(fill="x", pady=(8, 0))
+            self.refresh()
+        elif page == "assistant":
+            self.chat.pack(fill="x", pady=(10, 0))
+            self.status.pack(fill="x", pady=(8, 0))
+            self.refresh()
+
+    def history(self, hours):
+        if "/chat" not in self.pending:
+            self._run("/history", {"hours": hours})
 
     # ------------------------------------------------------------ 状态 / 反馈
     def _paint_message(self, text, level="ok", temporary=False):
@@ -301,28 +314,14 @@ class EnvironmentPane:
         self._paint_message(self._default_message, self._default_level, temporary=False)
 
     def _show_status(self, data):
-        s = data.get("status", {})
-        self.protection = s
-        if not s:
+        if data.get("error"):
             self.models = {}
-            self.model.configure(values=[])
             self.model.set("")
-            self._set_default(data.get("error") or "环境组件未就绪", "bad")
-            if "/chat" not in self.pending:
-                self._set_output("● 待机", DIM)
+            self._set_default("模型列表读取失败，请检查模型配置", "bad")
             return
-        relay = bool(s.get("relay") and s.get("protected"))
-        ready = bool(s.get("ready"))
-        policy = bool(s.get("chrome_policy"))
-        if not relay:
-            self._set_default("Chrome 转发未就绪", "bad")
-        elif not ready:
-            self._set_default("无法确认受管路由", "warn")
-        elif not policy:
-            self._set_default("Chrome 代理策略未安装", "warn")
-        else:
-            self._set_default("Chrome 配置与端口就绪 · 实际出口请点「查出口」", "ok")
-
+        if data.get("status"):
+            self.protection = data["status"]
+        self._set_default("选择模型后发送问题" if self.page == "assistant" else "浏览器检测仅代表本次请求", "info")
         self.options = data.get("models", {})
         self.default = data.get("default")
         visible = {name: model for name, model in self.options.items()
@@ -335,9 +334,12 @@ class EnvironmentPane:
         if selected:
             self.preferred = choice
         self.model.set(selected or ("模型不可用，请重新选择" if choice else "请选择模型"))
-        if not selected and choice:
+        if selected and self.page == "assistant":
+            self._set_default("本地处理 · 可读取脱敏观测摘要" if visible[choice]["local"] else
+                              "云端处理 · 发送问题和基础状态，不发送历史记录", "info")
+        if not selected and choice and self.page == "assistant":
             self._set_default("所选模型不可用，请手动选择其他模型", "warn")
-        if "/chat" not in self.pending:
+        if "/chat" not in self.pending and self.output_state.cget("text") != "本机记录":
             self._set_output("就绪" if selected else "待选择", ACCENT if selected else DIM)
 
     # ------------------------------------------------------------ 动作
@@ -345,7 +347,6 @@ class EnvironmentPane:
         self._run("/status")
 
     def refresh_now(self):
-        self.refresh()
         if self.refresh_external():
             self._notify("已请求更新外部观测。", "info")
         else:
@@ -363,13 +364,14 @@ class EnvironmentPane:
         self._run("/open", {})
 
     def _tick(self):
-        self.refresh()
+        if self.page == "assistant":
+            self.refresh()
         self.actions.after(5000, self._tick)
 
     def send(self):
         prompt = self.prompt.get().strip()
         model = self.models.get(self.model.get())
-        if prompt and model and model == self.preferred and "/chat" not in self.pending:
+        if prompt and model and model == self.preferred and not self.pending.intersection({"/chat", "/history"}):
             self._show_answer("模型正在响应…")
             self._set_output("响应中", WARN)
             self.console.configure(bg=ACCENT_DEEP)
@@ -421,6 +423,9 @@ class EnvironmentPane:
             self.pending.discard(path)
             if path == "/status":
                 self._show_status(data)
+            elif path == "/history":
+                self._show_answer(data.get("answer") or data.get("error", "暂无记录"))
+                self._set_output("本机记录", ACCENT)
             elif path == "/chat":
                 if data.get("answer"):
                     self._show_answer(data["answer"])

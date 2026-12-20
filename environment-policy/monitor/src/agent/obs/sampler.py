@@ -18,7 +18,7 @@ from collections import deque
 from .. import probe
 from .external import ExternalObserver
 from .internal import InternalObserver
-from .rules import Verdict, judge
+from .rules import Verdict, judge, prioritize
 from .store import Store
 
 LAT_TARGET = ("1.1.1.1", 443)
@@ -27,12 +27,13 @@ LAT_TARGET = ("1.1.1.1", 443)
 class Sampler:
     def __init__(self, settings, driver_getter=None, store: Store | None = None,
                  ext_interval: float = 60.0, lat_interval: float = 5.0,
-                 on_event=None):
+                 on_event=None, protection=None):
         self.s = settings
         self.store = store or Store()
         self.ext_interval = ext_interval
         self.lat_interval = lat_interval
         self.on_event = on_event
+        self.protection = protection
 
         if driver_getter is None:
             from ..drivers import get_driver
@@ -50,6 +51,7 @@ class Sampler:
         self._sequence = 0
         self._switch_until = 0.0
         self._errors = {}
+        self._progress = time.monotonic()
         self._issues = set()
         self._recovery_samples = 0
         self._recovery_seq = None
@@ -115,8 +117,8 @@ class Sampler:
                 v = fn()
                 if v:
                     return int(v)
-            except Exception:
-                pass
+            except (OSError, ValueError, TypeError):
+                return None
         r = probe.tcp_probe(LAT_TARGET[0], LAT_TARGET[1], timeout=3.0)
         return r.get("ms") if r.get("ok") else None
 
@@ -126,8 +128,10 @@ class Sampler:
             try:
                 self._lat_ring.append(self._measure_delay())
                 self._lat_ts = time.time()
-            except Exception:
+                self._issues.discard("latency")
+            except Exception as exc:
                 self._lat_ring.append(None)
+                self._fault("latency", exc)
             self._stop.wait(max(2.0, self.lat_interval))
 
     def _ext_loop(self):
@@ -170,8 +174,8 @@ class Sampler:
             try:
                 self._lat_ring.append(self._measure_delay())
                 self._lat_ts = time.time()
-            except Exception:
-                pass
+            except Exception as exc:
+                self._fault("latency", exc)
 
         # 内部
         intl = self.intl.collect(force_slow=force_slow)
@@ -189,8 +193,12 @@ class Sampler:
             self._switch_until = 0
         intl["_node_changed"] = time.monotonic() < self._switch_until
         intl["_ttl"] = max(20, self.ext_interval * 2)
-        if self.store.consume_refresh():
-            self.request_external()
+        try:
+            if self.store.consume_refresh():
+                self.request_external()
+            self._issues.discard("refresh")
+        except Exception as exc:
+            self._fault("refresh", exc)
 
         # 落库内部采样（节流，避免每秒一行把库撑爆）
         if force_ext or (now - self._last_db_ts) >= self.db_interval:
@@ -212,7 +220,11 @@ class Sampler:
             v = Verdict("warn", "config", "无法读取基线配置")
         if self._issues and v.level in ("ok", "info"):
             v = Verdict("warn", "storage", "观测记录异常，请查看本机日志")
-        if v.level in ("bad", "leak"):
+        host = v.to_dict()
+        protection = self.protection() if self.protection else None
+        if self.protection:
+            v = prioritize(host, protection)
+        if host["level"] in ("bad", "leak"):
             self._alerting = True
         if self._alerting:
             if v.level != "ok":
@@ -241,7 +253,7 @@ class Sampler:
             else:
                 self._issues.discard("verdict")
                 self._last_verdict_key = key
-            if v.hits:
+            if v.hits and v.code not in {"route", "bridge", "policy"}:
                 self._maybe_event(v)
 
         lat = self._lat_stats()
@@ -249,7 +261,7 @@ class Sampler:
             "ts": now,
             "ext": ext,
             "intl": intl,
-            "verdict": v.to_dict(),
+            "verdict": v.to_dict(), "host": host, "protection": protection,
             "latency": lat["latency"],
             "jitter": lat["jitter"],
             "loss": lat["loss"],
@@ -285,6 +297,7 @@ class Sampler:
             t0 = time.time()
             try:
                 self.store.publish(self.tick())
+                self._progress = time.monotonic()
                 self._issues.discard("publish")
             except Exception as exc:
                 self._fault("publish", exc)
@@ -300,6 +313,9 @@ class Sampler:
         threading.Thread(target=self._lat_loop, daemon=True).start()
         threading.Thread(target=self._ext_loop, daemon=True).start()
         return self
+
+    def stalled(self):
+        return not self._thread or not self._thread.is_alive() or time.monotonic() - self._progress > 90
 
     def stop(self):
         self._stop.set()

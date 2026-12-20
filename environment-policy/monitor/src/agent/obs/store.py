@@ -263,36 +263,24 @@ class Store:
 
     # ---------------------------------------------------------- 维护
     def prune(self, keep_days: int = 7) -> dict:
+        if keep_days < 1:
+            raise ValueError("Invalid retention period")
         cut = time.time() - keep_days * 86400
         removed = {}
         with self._lock:
             c = self._conn()
             for t in ("external_samples", "internal_samples", "verdicts"):
-                try:
-                    n = c.execute(f"SELECT COUNT(*) FROM {t} WHERE ts < ?", (cut,)).fetchone()[0]
-                    c.execute(f"DELETE FROM {t} WHERE ts < ?", (cut,))
-                    removed[t] = n
-                except Exception:
-                    pass
-            c.commit()
+                removed[t] = c.execute(f"DELETE FROM {t} WHERE ts < ?", (cut,)).rowcount
         return removed
 
     def checkpoint(self):
-        try:
-            c = self._conn()
-            c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        except Exception:
-            pass
+        self._conn().execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
     def vacuum(self):
-        try:
-            with self._lock:
-                c = self._conn()
-                c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                c.execute("VACUUM")
-                c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        except Exception:
-            pass
+        with self._lock:
+            self.checkpoint()
+            self._conn().execute("VACUUM")
+            self.checkpoint()
 
     def file_sizes(self) -> dict:
         out = {}
@@ -386,3 +374,57 @@ class MonitorReader:
             return Store.latest_ip_change(self, until)
         except sqlite3.Error:
             return None
+
+
+    def history(self, hours=24):
+        """A bounded local timeline, linking each exit change to nearby observations."""
+        if hours not in (1, 6, 24):
+            raise ValueError("Unsupported window")
+        start = time.time() - hours * 3600
+        conn = self._conn()
+        changes = conn.execute("""
+            SELECT ts FROM (SELECT ts, ip, LAG(ip) OVER (ORDER BY ts) AS prior
+            FROM external_samples WHERE ts>=? AND probe_ok=1 AND ip IS NOT NULL)
+            WHERE ip!=prior ORDER BY ts DESC""", (start,)).fetchall()
+        timeline = []
+        for row in changes[:6]:
+            ts = row["ts"]
+            nodes, modes, offline = conn.execute("""
+                SELECT COUNT(DISTINCT node),COUNT(DISTINCT mode),MIN(client_ok)
+                FROM internal_samples WHERE ts BETWEEN ? AND ?""", (ts-90, ts+15)).fetchone()
+            related = []
+            if nodes > 1:
+                related.append("节点变化")
+            if modes > 1:
+                related.append("模式变化")
+            if offline == 0:
+                related.append("控制器曾离线")
+            timeline.append({"time": time.strftime("%H:%M", time.localtime(ts)),
+                             "nearby": related})
+        codes = conn.execute("""SELECT code, COUNT(*) AS n FROM verdicts
+            WHERE ts>=? AND level IN ('bad','leak','warn') GROUP BY code ORDER BY n DESC LIMIT 5""",
+            (start,)).fetchall()
+        first, total = conn.execute("SELECT MIN(ts),COUNT(*) FROM external_samples WHERE ts>=? AND probe_ok=1",
+                                    (start,)).fetchone()
+        return {"hours": hours, "samples": total, "observed_from": first,
+                "changes": len(changes), "recent": timeline,
+                "warnings": {row["code"]: row["n"] for row in codes}}
+
+    def baseline_candidate(self):
+        import ipaddress
+        snap = self.snapshot()
+        ext = snap.get("ext", {})
+        if (not ext.get("probe_ok") or not 0 <= time.time() - ext.get("ts", 0) <= 120
+                or snap.get("issues") or snap.get("intl", {}).get("_node_changed") or ext.get("consistent") == 0
+                or snap["verdict"]["code"] not in ("ok", "R07")
+                or any(hit.get("code") != "R07" for hit in snap["verdict"].get("hits", []))):
+            raise ValueError("请在主机探测成功、结果一致且无其他异常时确认")
+        return str(ipaddress.ip_address(ext.get("ip")))
+
+    def confirm_baseline(self, previous, candidate):
+        from ..config import load_state, save_state
+        state = load_state(strict=True)
+        if state.get("baseline_ip") != previous or self.baseline_candidate() != candidate:
+            raise ValueError("观测或基线已变化，请重新打开核对")
+        state["baseline_ip"] = candidate
+        save_state(state)

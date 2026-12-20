@@ -17,7 +17,7 @@ ROOT = HERE.parent
 KIT_FILES = (
     "browser_probe.py", "chrome-bridge.py", "chrome-policy.py", "desktop_backend.py",
     "desktop_models.py", "global_whitelist.py", "host-setup.py", "hud.py", "hud_environment.py",
-    "hud_style.py", "install-desktop.py", "na-hud.pyw", "na-monitor.pyw", "prepare-stock.mjs",
+    "hud_style.py", "hud_overview.py", "orbit.png", "core_http.py", "install-desktop.py", "na-hud.pyw", "na-monitor.pyw", "prepare-stock.mjs",
     "render-stock.mjs", "routing.js", "startup_recovery.py", "stock.mjs", "verge-hud.bat",
     "whitelist.txt",
 )
@@ -54,7 +54,7 @@ def build(destination, cache):
     with TemporaryDirectory(dir=destination.parent) as folder:
         pending = Path(folder) / destination.name
         with ZipFile(pending, "w", ZIP_DEFLATED, compresslevel=4) as archive:
-            for name in ("Install.cmd", "setup.ps1", "windows_setup.py", "dependencies.json"):
+            for name in ("Install.cmd", "Versions.cmd", "setup.ps1", "windows_setup.py", "dependencies.json"):
                 archive.write(HERE / name, name)
             archive.writestr("开始使用.txt", (HERE / "README.md").read_text(encoding="utf-8").encode("utf-8-sig"))
             archive.write(ROOT / "LICENSE", "LICENSE")

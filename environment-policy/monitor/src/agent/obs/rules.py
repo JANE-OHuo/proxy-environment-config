@@ -48,7 +48,8 @@ RULES_SHORT = {
     "off": "TUN 已关闭",
     "recovering": "恢复观察", "unknown": "状态未知", "waiting": "等待检测", "stale": "观测过期",
     "switch": "切换后复测", "retry": "探测重试中", "offline": "监控离线",
-    "storage": "存储异常", "partial": "检测不完整", "bridge": "转发异常",
+    "storage": "存储异常", "partial": "检测不完整", "bridge": "转发离线", "route": "路由异常",
+    "policy": "策略未接入", "unverified": "等待核验",
     "config": "配置异常", "direct": "主机直连模式", "browser": "浏览器检测异常",
     "R01": "出口国家异常",
     "R02": "疑似 DNS 泄漏",
@@ -145,3 +146,34 @@ def judge(ext: dict | None, intl: dict | None, settings, state: dict | None = No
         top = sorted(hits, key=lambda x: -LEVELS.get(x["level"], 0))[0]
         return Verdict(level=top["level"], code=top["code"], msg=top["msg"], hits=hits)
     return Verdict(level="ok", code="ok", msg="本轮主机观测未发现异常", hits=[])
+
+
+def protection_issue(status):
+    if not status:
+        return Verdict("warn", "unverified", "尚未取得 Chrome 保护状态")
+    if not status.get("relay"):
+        return Verdict("bad", "bridge", "Chrome 转发离线，请修复转发")
+    if not status.get("protected") or not status.get("ready"):
+        return Verdict("bad", "route", "受管代理入口不可用，请检查 Verge")
+    if not status.get("chrome_policy"):
+        return Verdict("bad" if status.get("policy_expected") else "warn",
+                       "policy", "Chrome 策略未接入或未完整生效")
+    return None
+
+
+def prioritize(host, status, browser=None, now=None):
+    """Combine independent evidence without losing lower-priority reasons."""
+    choices = [protection_issue(status)]
+    if browser and 0 <= (time.time() if now is None else now) - browser.get("ts", 0) < 120:
+        if browser.get("webrtc", {}).get("public_udp") or browser.get("dns", {}).get("unexpected"):
+            choices.append(Verdict("warn", "browser", "浏览器检测有异常线索，请查看详情"))
+    choices.append(Verdict(**host))
+    choices = [v for v in choices if v is not None]
+    top = max(choices, key=lambda v: v.severity)
+    hits = []
+    for item in choices:
+        if item.hits:
+            hits.extend(item.hits)
+        elif item.level != "ok":
+            hits.append(dict(code=item.code, level=item.level, msg=item.msg))
+    return Verdict(top.level, top.code, top.msg, hits)

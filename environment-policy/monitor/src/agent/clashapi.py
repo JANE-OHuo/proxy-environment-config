@@ -8,8 +8,11 @@ from __future__ import annotations
 import json
 import os
 import socket
-import urllib.error
-import urllib.request
+import http.client
+try:
+    from . import core_http
+except ImportError:  # source tree, before desktop installation
+    import core_http
 from pathlib import Path
 
 CANDIDATE_PORTS = [9090, 9097, 9091, 9092, 9093, 6170, 63333]
@@ -31,29 +34,14 @@ def _port_open(port: int, host: str = "127.0.0.1", timeout: float = 0.4) -> bool
 
 def _read_verge_controller() -> tuple[int | None, str]:
     """从 Clash Verge 的运行时 config.yaml 读取 external-controller 与 secret。"""
-    import re
-    for d in VERGE_DIRS:
+    for directory in VERGE_DIRS:
         for name in ("config.yaml", "clash-config.yaml"):
-            p = d / name
-            if not p.exists():
-                continue
             try:
-                txt = p.read_text(encoding="utf-8", errors="replace")
-            except Exception:
+                return core_http.endpoint(directory / name)
+            except FileNotFoundError:
                 continue
-            m = re.search(r"^external-controller:\s*['\"]?([^\s'\"]+)", txt, re.M)
-            if not m:
-                continue
-            addr = m.group(1)
-            port = None
-            if ":" in addr:
-                try:
-                    port = int(addr.rsplit(":", 1)[1])
-                except Exception:
-                    port = None
-            s = re.search(r"^secret:\s*['\"]?([^\s'\"]*)", txt, re.M)
-            secret = s.group(1) if s else ""
-            return port, secret
+            except (OSError, ValueError):
+                return None, ""
     return None, ""
 
 
@@ -67,33 +55,14 @@ class ClashAPI:
     # ------------------------------------------------------------ 基础请求
     def _req(self, path: str, method: str = "GET", body: dict | None = None,
              timeout: float = 6.0) -> tuple[bool, dict | list | str]:
-        url = self.base + path
-        data = None
-        headers = {"Content-Type": "application/json"}
-        if self.secret:
-            headers["Authorization"] = f"Bearer {self.secret}"
-        if body is not None:
-            data = json.dumps(body).encode("utf-8")
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        if self.host != "127.0.0.1":
+            return False, "Only IPv4 loopback controllers are supported"
         try:
-            # 本地请求，禁用任何代理
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            with opener.open(req, timeout=timeout) as r:
-                raw = r.read().decode("utf-8", "replace")
-                if not raw.strip():
-                    return True, {}
-                try:
-                    return True, json.loads(raw)
-                except Exception:
-                    return True, raw
-        except urllib.error.HTTPError as exc:
-            try:
-                raw = exc.read().decode("utf-8", "replace")
-            except Exception:
-                raw = ""
-            return False, f"HTTP {exc.code}: {raw[:200]}"
-        except Exception as exc:
-            return False, f"{type(exc).__name__}: {exc}"
+            data = json.dumps(body) if body is not None else None
+            value = core_http.request(self.port, self.secret, path, method, data, timeout, 16 * 1024 * 1024)
+            return True, value if value is not None else {}
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            return False, type(exc).__name__
 
     # ------------------------------------------------------------ 端点
     def version(self) -> tuple[bool, dict | str]:
@@ -222,7 +191,7 @@ def detect(settings) -> tuple[ClashAPI | None, str]:
     for p in CANDIDATE_PORTS:
         if not _port_open(p):
             continue
-        api = ClashAPI(port=p, secret=secret_cfg)
+        api = ClashAPI(port=p)
         ok, _ = api.version()
         if ok:
             return api, f"自动探测 · 127.0.0.1:{p}"

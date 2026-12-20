@@ -110,7 +110,7 @@ def prepare():
             verify_candidate(candidate)
             candidate.unlink()
             atomic_copy(original, STATE / original.name)
-            for file in ("chrome-bridge.py", "host-setup.py", "global_whitelist.py"):
+            for file in ("core_http.py", "chrome-bridge.py", "host-setup.py", "global_whitelist.py"):
                 atomic_copy(HERE / file, STATE / file)
             bundle.rename(STATE / "bundle")
         print("Preflight succeeded. Original global extension backed up.")

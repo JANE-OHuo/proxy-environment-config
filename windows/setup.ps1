@@ -1,3 +1,4 @@
+param([switch]$Versions)
 $ErrorActionPreference = 'Stop'
 $state = Join-Path $env:LOCALAPPDATA 'ClashEnvironment'
 $pythonRoot = Join-Path $state 'Python'
@@ -55,7 +56,9 @@ try {
             throw "Python installation failed (exit $($result.ExitCode))."
         }
     }
-    & $python -B (Join-Path $PSScriptRoot 'windows_setup.py')
+    $options = @()
+    if ($Versions) { $options += '--versions' }
+    & $python -B (Join-Path $PSScriptRoot 'windows_setup.py') @options
     exit $LASTEXITCODE
 } catch {
     Write-Host $_.Exception.Message -ForegroundColor Red

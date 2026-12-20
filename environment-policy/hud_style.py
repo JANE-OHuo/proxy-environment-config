@@ -9,22 +9,22 @@ from tkinter import font as tkfont, ttk
 
 
 # ---------------------------------------------------------------- 色板
-BG = "#10151D"
-SURFACE = PANEL = "#19212D"
+BG = "#0F1520"
+SURFACE = PANEL = "#192331"
 PANEL_HI = "#253447"
-BORDER = "#283342"
+BORDER = "#253244"
 BORDER_HI = "#384A60"
 TEXT = "#EFF3FA"
 MUTED = "#ABBACD"
 DIM = "#8496AE"
-ACCENT = "#88B9FF"
+ACCENT = "#8DBBFF"
 ACCENT_2 = "#779BEE"
-ACCENT_3 = "#86E1D7"
+ACCENT_3 = "#60E4CE"
 ACCENT_DEEP = "#4268AA"
 ACCENT_SOFT = "#203553"
 VIOLET = ACCENT_2
 HOVER = PANEL_HI
-INK = "#10151D"
+INK = "#0F1520"
 GLOW_STOPS = (ACCENT_3, ACCENT, ACCENT_2)
 OK = "#65DFB4"
 INFO = "#A6B7CD"

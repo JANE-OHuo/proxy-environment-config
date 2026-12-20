@@ -1,7 +1,7 @@
 """Local Chrome proxy. Every outbound socket connects to the local mihomo core."""
 import argparse
 from base64 import b64encode
-from contextlib import closing
+import core_http
 import http.client
 import ipaddress
 import json
@@ -29,26 +29,9 @@ class Controller:
         return self.request(path)
 
     def request(self, path, method="GET", body=None):
-        text = self.config_path.read_text(encoding="utf-8-sig")
-        port = re.search(r"""^external-controller:\s*['"]?127\.0\.0\.1:(\d{1,5})(?=['"\s#]|$)""", text, re.M)
-        secret = re.search(r"""^secret:[ \t]*['"]?([A-Za-z0-9_.~+/=\-]+)""", text, re.M)
-        if not port:
-            raise ValueError("A loopback IPv4 controller is required")
-        headers = {"Authorization": "Bearer " + secret[1]} if secret else {}
-        if body is not None:
-            headers["Content-Type"] = "application/json"
-        with closing(http.client.HTTPConnection(LOOPBACK, int(port[1]), timeout=0.8)) as conn:
-            if method != "GET":
-                conn.timeout = 12
-            elif "/delay?" in path:
-                conn.timeout = 8
-            conn.request(method, path, body=body, headers=headers)
-            response = conn.getresponse()
-            if response.status == 204 and method != "GET":
-                return None
-            if response.status != 200:
-                raise OSError("The core rejected the local request")
-            return json.loads(response.read(256 * 1024))
+        port, secret = core_http.endpoint(self.config_path)
+        timeout = 12 if method != "GET" else 8 if "/delay?" in path else 0.8
+        return core_http.request(port, secret, path, method, body, timeout)
 
     def mode(self):
         value = self.get("/configs").get("mode", "")
